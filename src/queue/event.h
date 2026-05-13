@@ -98,9 +98,9 @@ typedef struct PschEvent {
   // Identity
   uint64 queryid;          // Query ID (from pg_stat_statements)
   uint64 parent_query_id;  // queryid of the calling query (0 if top-level)
-  Oid dbid;              // Database OID
-  Oid userid;            // User OID
-  int32 pid;             // Backend process ID
+  Oid dbid;                // Database OID
+  Oid userid;              // User OID
+  int32 pid;               // Backend process ID
   PschCmdType cmd_type;    // Command type (SELECT, UPDATE, etc.)
 
   // Results
