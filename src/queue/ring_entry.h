@@ -32,6 +32,7 @@ typedef struct PschRingEntry {
 
   // === Identity ===
   uint64 queryid;
+  uint64 parent_query_id;
   Oid dbid;
   Oid userid;
   int32 pid;
@@ -93,7 +94,6 @@ typedef struct PschRingEntry {
   uint8 client_addr_len;
 
   // === Query metadata ===
-  bool top_level;
   uint16 query_len;
 
   // --- DSA pointers replace the two trailing char arrays in PschEvent ---
@@ -110,6 +110,8 @@ StaticAssertDecl(offsetof(PschEvent, ts_start) == offsetof(PschRingEntry, ts_sta
                  "ts_start offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, queryid) == offsetof(PschRingEntry, queryid),
                  "queryid offset mismatch");
+StaticAssertDecl(offsetof(PschEvent, parent_query_id) == offsetof(PschRingEntry, parent_query_id),
+                 "parent_query_id offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, rows) == offsetof(PschRingEntry, rows),
                  "rows offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, shared_blks_hit) == offsetof(PschRingEntry, shared_blks_hit),
@@ -122,8 +124,6 @@ StaticAssertDecl(offsetof(PschEvent, err_message_len) == offsetof(PschRingEntry,
                  "err_message_len offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, application_name) == offsetof(PschRingEntry, application_name),
                  "application_name offset mismatch");
-StaticAssertDecl(offsetof(PschEvent, top_level) == offsetof(PschRingEntry, top_level),
-                 "top_level offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, query_len) == offsetof(PschRingEntry, query_len),
                  "query_len offset mismatch");
 // Fields after query_len diverge: PschEvent has char arrays, PschRingEntry
