@@ -164,6 +164,7 @@ struct ArrowBatchBuilder::Impl {
   arrow::StringBuilder trace_id_builder;
   arrow::StringBuilder span_id_builder;
   DictBuilder query_id_builder;
+  DictBuilder parent_query_id_builder;
   DictBuilder db_name_builder;
   DictBuilder db_user_builder;
   DictBuilder db_operation_builder;
@@ -235,6 +236,7 @@ struct ArrowBatchBuilder::Impl {
         arrow::field("trace_id", arrow::utf8()),
         arrow::field("span_id", arrow::utf8()),
         arrow::field("query_id", DictionaryUtf8Type()),
+        arrow::field("parent_query_id", DictionaryUtf8Type()),
         arrow::field("db_name", DictionaryUtf8Type()),
         arrow::field("db_user", DictionaryUtf8Type()),
         arrow::field("db_operation", DictionaryUtf8Type()),
@@ -331,10 +333,13 @@ struct ArrowBatchBuilder::Impl {
 
     IntBuf<uint64> queryid_buf;
     const std::string_view queryid = FormatInt(&queryid_buf, event.queryid);
+    IntBuf<uint64> parent_query_id_buf;
+    const std::string_view parent_query_id = FormatInt(&parent_query_id_buf, event.parent_query_id);
     IntBuf<int32> pid_buf;
     const std::string_view pid = FormatInt(&pid_buf, event.pid);
 
     if (!AppendString(&query_id_builder, queryid, "Arrow query_id append") ||
+        !AppendString(&parent_query_id_builder, parent_query_id, "Arrow parent_query_id append") ||
         !AppendString(&db_name_builder, db_name, "Arrow db_name append") ||
         !AppendString(&db_user_builder, db_user, "Arrow db_user append") ||
         !AppendString(&db_operation_builder, PschCmdTypeToString(event.cmd_type),
@@ -508,6 +513,7 @@ struct ArrowBatchBuilder::Impl {
         !add_array(&trace_id_builder, "Arrow trace_id finish") ||
         !add_array(&span_id_builder, "Arrow span_id finish") ||
         !add_dict_array(&query_id_builder, "Arrow query_id finish") ||
+        !add_dict_array(&parent_query_id_builder, "Arrow parent_query_id finish") ||
         !add_dict_array(&db_name_builder, "Arrow db_name finish") ||
         !add_dict_array(&db_user_builder, "Arrow db_user finish") ||
         !add_dict_array(&db_operation_builder, "Arrow db_operation finish") ||
@@ -616,6 +622,7 @@ struct ArrowBatchBuilder::Impl {
     trace_id_builder.Reset();
     span_id_builder.Reset();
     query_id_builder.ResetFull();
+    parent_query_id_builder.ResetFull();
     db_name_builder.ResetFull();
     db_user_builder.ResetFull();
     db_operation_builder.ResetFull();
