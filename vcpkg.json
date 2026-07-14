@@ -6,7 +6,7 @@
     {
       "name": "opentelemetry-cpp",
       "default-features": false,
-      "features": ["otlp-grpc"]
+      "features": ["otlp-http"]
     },
     {
       "name": "arrow",
@@ -15,5 +15,12 @@
     "lz4",
     "openssl",
     "zstd"
+  ],
+  "overrides": [
+    {
+      "name": "openssl",
+      "version": "3.0.8",
+      "port-version": 2
+    }
   ]
 }

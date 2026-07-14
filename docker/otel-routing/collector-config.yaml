@@ -14,8 +14,8 @@
 receivers:
   otlp:
     protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
 
 connectors:
   routing:
@@ -52,7 +52,7 @@ extensions:
 service:
   extensions: [health_check]
   pipelines:
-    # Ingress: receive OTLP gRPC and hand off to the routing connector.
+    # Ingress: receive OTLP HTTP and hand off to the routing connector.
     logs/in:
       receivers: [otlp]
       exporters: [routing]
