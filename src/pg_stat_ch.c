@@ -15,6 +15,7 @@
 
 #include "config/guc.h"
 #include "hooks/hooks.h"
+#include "hooks/net_bytes.h"
 #include "queue/shmem.h"
 #include "worker/bgworker.h"
 
@@ -160,4 +161,31 @@ Datum pg_stat_ch_flush(PG_FUNCTION_ARGS) {
   (void)fcinfo;
   PschSignalFlush();
   PG_RETURN_VOID();
+}
+
+// DEBUG/GATE ONLY: raw TCP_INFO egress counters for this backend's client
+// socket.  Used to validate the carry-model measurement before building the
+// event path; remove before shipping.
+PG_FUNCTION_INFO_V1(pg_stat_ch_net_bytes);
+Datum pg_stat_ch_net_bytes(PG_FUNCTION_ARGS) {
+  TupleDesc tupdesc;
+  Datum values[3];
+  bool nulls[3] = {false, false, false};
+
+  if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE) {
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("function returning record called in context that cannot "
+                           "accept type record")));
+  }
+  tupdesc = BlessTupleDesc(tupdesc);
+
+  NetBytes nb;
+  PschGetNetBytes(&nb);
+
+  values[0] = Int64GetDatum((int64)nb.bytes_sent);
+  values[1] = Int64GetDatum((int64)nb.bytes_retrans);
+  values[2] = BoolGetDatum(nb.valid);
+
+  HeapTuple tuple = heap_form_tuple(tupdesc, values, nulls);
+  PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
 }

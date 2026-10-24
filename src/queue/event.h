@@ -161,6 +161,12 @@ typedef struct PschEvent {
   bool top_level;
   uint16 query_len;  // Actual length of query text
 
+  // Bytes sent to the client for this query, as counted by the kernel (so
+  // after TLS encryption, and including any TCP retransmits). Only set for
+  // top-level queries on a TCP connection; 0 otherwise.
+  int64 net_bytes_sent;
+  int64 net_bytes_retrans;
+
   // Variable-length text fields — kept last so the fixed-size prefix can be
   // block-copied between PschEvent and PschRingEntry with a single memcpy.
   char err_message[PSCH_MAX_ERR_MSG_LEN];  // Error message text (truncated if necessary)

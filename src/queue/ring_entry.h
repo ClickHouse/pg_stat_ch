@@ -96,6 +96,9 @@ typedef struct PschRingEntry {
   bool top_level;
   uint16 query_len;
 
+  int64 net_bytes_sent;
+  int64 net_bytes_retrans;
+
   // --- DSA pointers replace the two trailing char arrays in PschEvent ---
   dsa_pointer err_message_dsa;  // was: char err_message[PSCH_MAX_ERR_MSG_LEN]
   dsa_pointer query_dsa;        // was: char query[PSCH_MAX_QUERY_LEN]
@@ -126,6 +129,8 @@ StaticAssertDecl(offsetof(PschEvent, top_level) == offsetof(PschRingEntry, top_l
                  "top_level offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, query_len) == offsetof(PschRingEntry, query_len),
                  "query_len offset mismatch");
+StaticAssertDecl(offsetof(PschEvent, net_bytes_sent) == offsetof(PschRingEntry, net_bytes_sent),
+                 "net_bytes_sent offset mismatch");
 // Fields after query_len diverge: PschEvent has char arrays, PschRingEntry
 // has dsa_pointers.  Intentional, fixed prefix up to query_len is
 // block-copied with single memcpy.
