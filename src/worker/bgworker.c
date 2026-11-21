@@ -23,6 +23,7 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -34,6 +35,7 @@
 #include "utils/guc.h"
 #include "utils/wait_event.h"
 
+#include "queue/name_cache.h"
 #include "queue/psch_dsa.h"
 #include "queue/shmem.h"
 
@@ -125,10 +127,14 @@ static void ExportBatchWithRecovery(void) {
     volatile int exported = 0;
 
     PG_TRY();
-    { exported = PschExportBatch(); }
+    {
+      PschNameCacheRefresh();
+      exported = PschExportBatch();
+    }
     PG_CATCH();
     {
       EmitErrorReport();
+      AbortCurrentTransaction();
       FlushErrorState();
       elog(WARNING, "pg_stat_ch: export error, will retry");
     }

@@ -23,7 +23,13 @@ runs:
           # Full clone required — Arrow depends on Boost, which needs vcpkg git history
           git clone https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
           git -C "$HOME/vcpkg" checkout "$VCPKG_COMMIT"
-          "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          # Release CDN intermittently rejects redirect JWT as expired (HTTP 618), which
+          # curl --retry ignores. Rerun to fetch fresh redirect
+          for attempt in 1 2 3 4 5; do
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics && break
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 5))
+          done
         else
           git -C "$HOME/vcpkg" fetch --quiet origin "$VCPKG_COMMIT" || true
           git -C "$HOME/vcpkg" checkout "$VCPKG_COMMIT"

@@ -28,6 +28,11 @@ int PschEnqueueBatch(const PschEvent* events, int count);
 // Dequeue an event from the ring buffer (returns true if event was available)
 bool PschDequeueEvent(PschEvent* event);
 
+// Visit identities of up to max queued events, oldest first, without
+// consuming. Bgworker only, producers never write slots between tail and head.
+// PschDequeueEvent consumes only events visited by last completed call
+void PschVisitQueued(int max, void (*visit)(Oid dbid, Oid userid));
+
 // pg_stat_ch.batch_max clamped to the ring buffer capacity.
 int PschEffectiveBatchMax(void);
 

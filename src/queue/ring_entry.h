@@ -31,15 +31,10 @@ typedef struct PschRingEntry {
   uint64 duration_us;
 
   // === Identity ===
+  uint64 queryid;
   Oid dbid;
   Oid userid;
-  char datname[NAMEDATALEN];
-  uint8 datname_len;
-  char username[NAMEDATALEN];
-  uint8 username_len;
   int32 pid;
-  uint64 queryid;
-  bool top_level;
   PschCmdType cmd_type;
 
   // === Results ===
@@ -96,6 +91,9 @@ typedef struct PschRingEntry {
   uint8 application_name_len;
   char client_addr[PSCH_MAX_CLIENT_ADDR_LEN];
   uint8 client_addr_len;
+
+  // === Query metadata ===
+  bool top_level;
   uint16 query_len;
 
   // --- DSA pointers replace the two trailing char arrays in PschEvent ---
@@ -124,6 +122,8 @@ StaticAssertDecl(offsetof(PschEvent, err_message_len) == offsetof(PschRingEntry,
                  "err_message_len offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, application_name) == offsetof(PschRingEntry, application_name),
                  "application_name offset mismatch");
+StaticAssertDecl(offsetof(PschEvent, top_level) == offsetof(PschRingEntry, top_level),
+                 "top_level offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, query_len) == offsetof(PschRingEntry, query_len),
                  "query_len offset mismatch");
 // Fields after query_len diverge: PschEvent has char arrays, PschRingEntry

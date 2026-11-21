@@ -3,6 +3,7 @@ extern "C" {
 }
 
 #include "queue/event.h"
+#include "queue/name_cache.h"
 
 #include <arrow/array/array_dict.h>
 #include <arrow/array/builder_binary.h>
@@ -308,10 +309,6 @@ struct ArrowBatchBuilder::Impl {
       return false;
     }
 
-    const auto datname_len =
-        ClampFieldLen(event.datname_len, static_cast<uint8>(sizeof(event.datname)), "datname_len");
-    const auto username_len = ClampFieldLen(
-        event.username_len, static_cast<uint8>(sizeof(event.username)), "username_len");
     const auto app_len =
         ClampFieldLen(event.application_name_len, static_cast<uint8>(PSCH_MAX_APP_NAME_LEN),
                       "application_name_len");
@@ -324,8 +321,8 @@ struct ArrowBatchBuilder::Impl {
     const auto err_sqlstate_len =
         static_cast<size_t>(strnlen(event.err_sqlstate, sizeof(event.err_sqlstate)));
 
-    const std::string_view db_name(event.datname, datname_len);
-    const std::string_view db_user(event.username, username_len);
+    const std::string_view db_name(PschDatabaseName(event.dbid));
+    const std::string_view db_user(PschRoleName(event.userid));
     const std::string_view app(event.application_name, app_len);
     const std::string_view client_addr(event.client_addr, client_addr_len);
     const std::string_view query_text(event.query, query_len);

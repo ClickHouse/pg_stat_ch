@@ -139,7 +139,7 @@ dsa_pointer PschQueryInternAcquire(const char* query, uint16 query_len) {
     return InvalidDsaPointer;
   }
 
-  dsa = PschDsaAttach();
+  dsa = PschDsaAttached();
   if (dsa == NULL) {
     return InvalidDsaPointer;
   }

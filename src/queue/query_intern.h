@@ -64,8 +64,7 @@ void PschQueryInternShmemInit(LWLockPadded* lwlock_base);
 // (collisions are treated as a miss with no insert — exporting empty query
 // text is preferable to exporting the wrong SQL).
 //
-// Attaches lazily via PschDsaAttach; returns InvalidDsaPointer if DSA is
-// unavailable.
+// Never attaches, returns InvalidDsaPointer until PschDsaAttach has run
 dsa_pointer PschQueryInternAcquire(const char* query, uint16 query_len);
 
 // Resolve `ref` into the caller's buffer and drop one reference.
