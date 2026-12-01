@@ -125,7 +125,7 @@ void RecordExporterFailure(const char* message);
 //
 //   for (const auto &ev : events) {
 //     exporter->BeginRow(); // no-op or initialize tag map
-//     col_user->Append(ev.username);
+//     col_user->Append(PschRoleName(ev.userid));
 //     col_rows->Append(ev.rows);
 //     if (!exporter->EndRow()) break; // false after failed mid-batch flush
 //   }

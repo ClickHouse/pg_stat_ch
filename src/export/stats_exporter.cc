@@ -22,6 +22,7 @@ extern "C" {
 #include "export/sqlcommenter_parse.h"
 #include "export/stats_exporter.h"
 #include "queue/event.h"
+#include "queue/name_cache.h"
 #include "queue/shmem.h"
 
 namespace {
@@ -290,8 +291,8 @@ void ExportEventStatsInternal(PschEvent* event, int max_events, StatsExporter* e
 
     col_ts->Append(ev.ts_start + kPostgresEpochOffsetUs);
     col_duration_us->Append(ev.duration_us);
-    col_db_name->Append(std::string(ev.datname, ev.datname_len));
-    col_db_user->Append(std::string(ev.username, ev.username_len));
+    col_db_name->Append(PschDatabaseName(ev.dbid));
+    col_db_user->Append(PschRoleName(ev.userid));
     col_pid->Append(ev.pid);
     col_query_id->Append(static_cast<int64_t>(ev.queryid));
     col_db_operation->Append(PschCmdTypeToString(ev.cmd_type));

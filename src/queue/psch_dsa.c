@@ -76,11 +76,15 @@ dsa_area* PschDsaAttach(void) {
   return psch_dsa;
 }
 
+dsa_area* PschDsaAttached(void) {
+  return psch_dsa;
+}
+
 dsa_pointer PschDsaAllocString(const char* src, uint16 len, uint16 max_len) {
   if (len == 0) {
     return InvalidDsaPointer;
   }
-  dsa_area* dsa = PschDsaAttach();
+  dsa_area* dsa = psch_dsa;
   if (dsa == NULL) {
     return InvalidDsaPointer;
   }

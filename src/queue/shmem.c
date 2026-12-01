@@ -53,6 +53,10 @@ PschSharedState* psch_shared_state = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 
+// Bgworker only, end of last PschVisitQueued scan. Dequeue stops here so events
+// queued after scan wait for next scan, which applies renames committed since
+static uint64 visited_end = 0;
+
 static inline PschRingEntry* GetRingBuffer(void) {
   return (PschRingEntry*)((char*)psch_shared_state + sizeof(PschSharedState));
 }
@@ -72,11 +76,14 @@ static inline PschRingEntry* GetRingBuffer(void) {
 // DETECTING OVERFLOW: Check pg_stat_ch_stats().dropped > 0 or look for the WARNING
 // in PostgreSQL logs. The overflow_logged flag prevents log spam by warning only once
 // until stats are reset.
-static void HandleOverflow(void) {
+//
+// Callers inside error capture pass report=false: emit_log_hook must not throw,
+// and ereport can, through CHECK_FOR_INTERRUPTS or a failed client write
+static void HandleOverflow(bool report) {
   pg_atomic_fetch_add_u64(&psch_shared_state->dropped, 1);
 
   // Log overflow warning once to avoid log spam (pg_stat_monitor pattern)
-  if (pg_atomic_test_set_flag(&psch_shared_state->overflow_logged)) {
+  if (report && pg_atomic_test_set_flag(&psch_shared_state->overflow_logged)) {
     ereport(WARNING,
             (errmsg("pg_stat_ch: queue overflow, events being dropped"),
              errhint("Consider increasing pg_stat_ch.queue_capacity or reducing query load.")));
@@ -97,12 +104,12 @@ static const size_t kFixedPrefixSize =
 // slots) rather than PschEvent (~4.5KB).  Query text and error messages are
 // allocated in a DSA area and referenced by dsa_pointer.  On DSA OOM the
 // event is still enqueued with numeric data intact; only the string is lost.
-static bool TryEnqueueLocked(const PschEvent* event, uint32 capacity) {
+static bool TryEnqueueLocked(const PschEvent* event, uint32 capacity, bool report) {
   uint64 head = pg_atomic_read_u64(&psch_shared_state->head);
   uint64 tail = pg_atomic_read_u64(&psch_shared_state->tail);
 
   if (head - tail >= capacity || psch_debug_force_locked_overflow) {
-    HandleOverflow();
+    HandleOverflow(report);
     return false;
   }
   if (psch_debug_force_locked_error) {
@@ -316,9 +323,6 @@ bool PschEnqueueEvent(const PschEvent* event) {
     return false;
   }
 
-  // Attach before taking the guard or lock, attach allocates and can throw
-  PschDsaAttach();
-
   // Suppress error capture for the duration of this function to prevent deadlock.
   // HandleOverflow() calls ereport(WARNING) which triggers emit_log_hook, which
   // would re-enter PschEnqueueEvent() and deadlock on LWLockAcquire. Restore
@@ -336,7 +340,7 @@ bool PschEnqueueEvent(const PschEvent* event) {
   uint64 head = pg_atomic_read_u64(&psch_shared_state->head);
 
   if (head - tail >= capacity) {
-    HandleOverflow();
+    HandleOverflow(!saved_capture);
     PschSuppressErrorCapture(saved_capture);
     return false;
   }
@@ -345,7 +349,7 @@ bool PschEnqueueEvent(const PschEvent* event) {
   if (LWLockConditionalAcquire(psch_shared_state->lock, LW_EXCLUSIVE)) {
     bool result = false;
     PG_TRY();
-    { result = TryEnqueueLocked(event, capacity); }
+    { result = TryEnqueueLocked(event, capacity, !saved_capture); }
     PG_CATCH();
     {
       ReleaseQueueLockOnError(saved_capture);
@@ -369,7 +373,6 @@ int PschEnqueueBatch(const PschEvent* events, int count) {
   if (psch_shared_state == NULL || !psch_enabled || count == 0)
     return 0;
 
-  PschDsaAttach();
   bool saved_capture = PschSuppressErrorCapture(true);
   uint32 capacity = psch_shared_state->capacity;
 
@@ -378,7 +381,7 @@ int PschEnqueueBatch(const PschEvent* events, int count) {
   uint64 head = pg_atomic_read_u64(&psch_shared_state->head);
   if (head - tail >= capacity) {
     for (int i = 0; i < count; i++)
-      HandleOverflow();
+      HandleOverflow(!saved_capture);
     PschSuppressErrorCapture(saved_capture);
     return 0;
   }
@@ -388,7 +391,7 @@ int PschEnqueueBatch(const PschEvent* events, int count) {
   PG_TRY();
   {
     for (int i = 0; i < count; i++) {
-      if (TryEnqueueLocked(&events[i], capacity))
+      if (TryEnqueueLocked(&events[i], capacity, !saved_capture))
         enqueued++;
     }
   }
@@ -417,7 +420,8 @@ int PschEnqueueBatch(const PschEvent* events, int count) {
 // After return the caller owns a self-contained PschEvent with inline strings.
 //
 // MEMORY BARRIERS: Critical for correctness on weakly-ordered CPUs:
-// 1. pg_read_barrier() after reading head ensures we see the producer's writes
+// 1. pg_read_barrier() after reading head in PschVisitQueued ensures we see the
+//    producer's writes
 // 2. pg_write_barrier() before updating tail ensures our copy completes first
 // Without these, we could read stale event data or signal completion too early.
 //
@@ -429,16 +433,10 @@ bool PschDequeueEvent(PschEvent* event) {
     return false;
   }
 
-  // Read head with acquire semantics - we must see producer's latest writes
-  uint64 head = pg_atomic_read_u64(&psch_shared_state->head);
-  // pg_read_barrier() is sufficient here (vs full pg_memory_barrier() in GetStats)
-  // because this is a read-only path - we're not writing anything that needs to be
-  // visible to producers before we complete the read.
-  pg_read_barrier();
+  // PschVisitQueued read head and issued read barrier, visited_end <= head
   uint64 tail = pg_atomic_read_u64(&psch_shared_state->tail);
-
-  if (head == tail) {
-    return false;  // Queue is empty
+  if (tail >= visited_end) {
+    return false;
   }
 
   // Fast modulo via bitmask (requires power-of-2 capacity)
@@ -471,6 +469,24 @@ bool PschDequeueEvent(PschEvent* event) {
   pg_write_barrier();
   pg_atomic_write_u64(&psch_shared_state->tail, tail + 1);
   return true;
+}
+
+void PschVisitQueued(int max, void (*visit)(Oid dbid, Oid userid)) {
+  if (psch_shared_state == NULL) {
+    return;
+  }
+  uint64 head = pg_atomic_read_u64(&psch_shared_state->head);
+  pg_read_barrier();
+  uint64 tail = pg_atomic_read_u64(&psch_shared_state->tail);
+  uint32 mask = psch_shared_state->capacity - 1;
+  uint64 end = tail + Min(head - tail, (uint64)max);
+  // Throwing visit leaves later events unvisited
+  visited_end = tail;
+  for (uint64 pos = tail; pos != end; pos++) {
+    const PschRingEntry* slot = &GetRingBuffer()[pos & mask];
+    visit(slot->dbid, slot->userid);
+  }
+  visited_end = end;
 }
 
 // A batch above queue_capacity is unreachable: one drain pass cannot yield more
