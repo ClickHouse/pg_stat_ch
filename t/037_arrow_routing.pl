@@ -30,7 +30,7 @@
 #   3. Wait for JSONL files in docker/otel-routing/output/ and assert each
 #      arm landed where expected based on the marker value.
 #
-# Constraint: the routing collector binds fixed host ports (14317 OTLP gRPC,
+# Constraint: the routing collector binds fixed host ports (14318 OTLP HTTP,
 # 23133 health) and a fixed output directory, so at most one instance of this
 # test can run per machine. CI runs the TAP suite sequentially (prove without
 # -j); two concurrent local runs of the suite would collide here regardless
@@ -64,8 +64,8 @@ if (!psch_routing_collector_available()) {
 
 # Runs on every exit path — normal completion, plan skip_all above, or a die()
 # anywhere in the test body. Without this, a mid-test failure would leak the
-# collector and its host ports (14317, 23133); t/026_arrow_dump.pl and
-# t/036_unified_arrow_e2e.pl rely on nothing listening on 14317.
+# collector and its host ports (14318, 23133); t/026_arrow_dump.pl and
+# t/036_unified_arrow_e2e.pl rely on nothing listening on 14318.
 END {
     # system() inside END sets $?, which would clobber the script's exit
     # code; preserve it.
@@ -94,7 +94,7 @@ pg_stat_ch.queue_capacity = 65536
 pg_stat_ch.flush_interval_ms = 100
 pg_stat_ch.batch_max = 100
 pg_stat_ch.use_otel = on
-pg_stat_ch.otel_endpoint = 'localhost:14317'
+pg_stat_ch.otel_endpoint = 'http://localhost:14318/v1/logs'
 pg_stat_ch.otel_arrow_passthrough = $arrow_passthrough
 pg_stat_ch.use_unified_arrow_exporter = $unified
 pg_stat_ch.hostname = 'routing-test-host'

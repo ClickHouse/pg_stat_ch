@@ -9,7 +9,7 @@
 # Flow:
 #   1. Spin up a node with use_unified_arrow_exporter=on +
 #      debug_arrow_dump_dir set. The OTel endpoint points at a non-existent
-#      collector — the bgworker's gRPC send fails, but MaybeDumpArrowBatch
+#      collector — the bgworker's HTTP send fails, but MaybeDumpArrowBatch
 #      fires BEFORE the send, so IPC files still land on disk regardless.
 #   2. Run a known set of queries to populate the queue.
 #   3. Wait for IPC files to appear in the dump dir.
@@ -66,7 +66,7 @@ pg_stat_ch.queue_capacity = 65536
 pg_stat_ch.flush_interval_ms = 100
 pg_stat_ch.batch_max = 100
 pg_stat_ch.use_otel = on
-pg_stat_ch.otel_endpoint = 'localhost:14317'
+pg_stat_ch.otel_endpoint = 'http://localhost:14318/v1/logs'
 pg_stat_ch.otel_arrow_passthrough = on
 pg_stat_ch.use_unified_arrow_exporter = on
 pg_stat_ch.debug_arrow_dump_dir = '$dump_dir'
@@ -92,7 +92,7 @@ $node->safe_psql('postgres', 'SELECT pg_stat_ch_flush()');
 
 # ----------------------------------------------------------------------------
 # Wait for IPC files in the dump dir. The bgworker writes them out before
-# the gRPC SendArrowBatch call, so we see them even though OTel send fails.
+# the HTTP send, so we see them even though OTel send fails.
 # ----------------------------------------------------------------------------
 my @ipc_files;
 my $deadline = time() + 10;
