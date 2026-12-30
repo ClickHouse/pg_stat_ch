@@ -43,6 +43,8 @@ like($result, qr/pg_stat_ch\.batch_max\|integer\|sighup/,
     'batch_max: integer, sighup context');
 
 # Verify default values
+is($node->safe_psql('postgres', "SHOW pg_stat_ch.track_net_bytes"), 'off',
+    'client egress tracking is opt-in');
 my $enabled = $node->safe_psql('postgres', "SHOW pg_stat_ch.enabled");
 is($enabled, 'on', 'enabled default is on');
 

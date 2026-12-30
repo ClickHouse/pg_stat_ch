@@ -134,6 +134,12 @@ typedef struct PschEvent {
   int64 cpu_user_time_us;
   int64 cpu_sys_time_us;
 
+  // Bytes sent to the client for this query, as counted by the kernel (so
+  // after TLS encryption, and including any TCP retransmits). Only set for
+  // top-level queries on a TCP connection; 0 otherwise.
+  int64 net_bytes_sent;
+  int64 net_bytes_retrans;
+
   // JIT instrumentation (PG15+, 0 if not available)
   int32 jit_functions;
   int32 jit_generation_time_us;
@@ -160,12 +166,6 @@ typedef struct PschEvent {
   // Query metadata
   bool top_level;
   uint16 query_len;  // Actual length of query text
-
-  // Bytes sent to the client for this query, as counted by the kernel (so
-  // after TLS encryption, and including any TCP retransmits). Only set for
-  // top-level queries on a TCP connection; 0 otherwise.
-  int64 net_bytes_sent;
-  int64 net_bytes_retrans;
 
   // Variable-length text fields — kept last so the fixed-size prefix can be
   // block-copied between PschEvent and PschRingEntry with a single memcpy.

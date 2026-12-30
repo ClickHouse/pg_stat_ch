@@ -267,8 +267,10 @@ void ExportEventStatsInternal(PschEvent* event, int max_events, StatsExporter* e
   auto col_cpu_user_time_us = exporter->StatHCInt64("cpu_user_time_us");
   auto col_cpu_sys_time_us = exporter->StatHCInt64("cpu_sys_time_us");
 
-  auto col_net_bytes_sent = exporter->StatHCInt64("net_bytes_sent");
-  auto col_net_bytes_retrans = exporter->StatHCInt64("net_bytes_retrans");
+  auto col_net_bytes_sent =
+      psch_track_net_bytes ? exporter->StatHCInt64("net_bytes_sent") : nullptr;
+  auto col_net_bytes_retrans =
+      psch_track_net_bytes ? exporter->StatHCInt64("net_bytes_retrans") : nullptr;
 
   auto col_jit_functions = exporter->StatLCInt32("jit_functions");
   auto col_jit_generation_time_us = exporter->StatLCInt32("jit_generation_time_us");
@@ -334,8 +336,10 @@ void ExportEventStatsInternal(PschEvent* event, int max_events, StatsExporter* e
     col_cpu_user_time_us->Append(ev.cpu_user_time_us);
     col_cpu_sys_time_us->Append(ev.cpu_sys_time_us);
 
-    col_net_bytes_sent->Append(ev.net_bytes_sent);
-    col_net_bytes_retrans->Append(ev.net_bytes_retrans);
+    if (psch_track_net_bytes) {
+      col_net_bytes_sent->Append(ev.net_bytes_sent);
+      col_net_bytes_retrans->Append(ev.net_bytes_retrans);
+    }
 
     col_jit_functions->Append(ev.jit_functions);
     col_jit_generation_time_us->Append(ev.jit_generation_time_us);

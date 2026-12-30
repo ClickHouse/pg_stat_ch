@@ -141,6 +141,12 @@ Extract [sqlcommenter](https://google.github.io/sqlcommenter/) labels from query
 
 When enabled, the background worker parses the `/* key='value' */` comment that ends each query and exports the pairs as a JSON object in the `labels` column (the `labels` attribute in OpenTelemetry). When disabled, no `labels` column is sent, so ClickHouse stores its `{}` default. Apply the `labels` schema migration before enabling it.
 
+### `pg_stat_ch.track_net_bytes`
+
+Defaults to `off`. Apply the `add_net_bytes` ClickHouse migration, set `pg_stat_ch.track_net_bytes = on` in `postgresql.conf`, and restart PostgreSQL to enable it.
+
+On supported Linux TCP connections, pg_stat_ch reads the socket counters once per eligible top-level statement, before applying the duration and sampling filters. The direct ClickHouse exporter records bytes sent (including retransmissions) and bytes retransmitted in `net_bytes_sent` and `net_bytes_retrans`. These are estimates based on statement boundaries. A captured event waits for the next eligible statement or backend exit so the counters include the response tail. Unsupported connections enqueue events immediately with zero counts.
+
 ## Queue
 
 The shared-memory ring buffer sits between the foreground hooks and the background worker. These settings control its size and drain behavior.

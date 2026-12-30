@@ -30,6 +30,7 @@ int psch_otel_log_batch_size = 8192;
 int psch_otel_log_max_bytes = 3 * 1024 * 1024;  // 3 MiB: gRPC default max is 4 MiB
 int psch_otel_log_delay_ms = 100;
 int psch_otel_metric_interval_ms = 5000;
+bool psch_track_net_bytes = false;
 bool psch_track_labels = false;
 bool psch_debug_force_locked_overflow = false;
 bool psch_debug_force_locked_error = false;
@@ -408,6 +409,17 @@ void PschInitGuc(void) {
       &psch_debug_arrow_dump_dir,
       "",
       PGC_SIGHUP,
+      0,
+      NULL, NULL, NULL);
+
+  DefineCustomBoolVariable(
+      "pg_stat_ch.track_net_bytes",
+      "Track bytes sent and retransmitted on Linux client TCP connections.",
+      "Samples socket counters at top-level statement boundaries. Enable after applying "
+      "the net_bytes schema migration.",
+      &psch_track_net_bytes,
+      false,
+      PGC_POSTMASTER,
       0,
       NULL, NULL, NULL);
 

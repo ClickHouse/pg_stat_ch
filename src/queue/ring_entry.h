@@ -69,6 +69,9 @@ typedef struct PschRingEntry {
   int64 cpu_user_time_us;
   int64 cpu_sys_time_us;
 
+  int64 net_bytes_sent;
+  int64 net_bytes_retrans;
+
   // === JIT instrumentation ===
   int32 jit_functions;
   int32 jit_generation_time_us;
@@ -95,9 +98,6 @@ typedef struct PschRingEntry {
   // === Query metadata ===
   bool top_level;
   uint16 query_len;
-
-  int64 net_bytes_sent;
-  int64 net_bytes_retrans;
 
   // --- DSA pointers replace the two trailing char arrays in PschEvent ---
   dsa_pointer err_message_dsa;  // was: char err_message[PSCH_MAX_ERR_MSG_LEN]
@@ -131,6 +131,8 @@ StaticAssertDecl(offsetof(PschEvent, query_len) == offsetof(PschRingEntry, query
                  "query_len offset mismatch");
 StaticAssertDecl(offsetof(PschEvent, net_bytes_sent) == offsetof(PschRingEntry, net_bytes_sent),
                  "net_bytes_sent offset mismatch");
+StaticAssertDecl(offsetof(PschRingEntry, net_bytes_retrans) < offsetof(PschRingEntry, query_len),
+                 "network counters must be inside the prefix copied by the queue");
 // Fields after query_len diverge: PschEvent has char arrays, PschRingEntry
 // has dsa_pointers.  Intentional, fixed prefix up to query_len is
 // block-copied with single memcpy.

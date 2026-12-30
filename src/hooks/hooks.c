@@ -71,6 +71,8 @@ static bool system_init = false;
 static bool have_pending_event = false;
 static PschEvent pending_event;
 static NetBytes net_start = {0};
+static bool net_unavailable = false;
+static QueryDesc* net_query = NULL;
 static bool net_exit_hook_registered = false;
 
 // Session-local registry of parse-time query text looked up later by
@@ -404,6 +406,9 @@ static void FlushPendingEvent(const NetBytes* now) {
 static void FlushPendingEventAtExit(int code, Datum arg) {
   (void)code;
   (void)arg;
+  if (!have_pending_event) {
+    return;
+  }
   NetBytes now;
   PschGetNetBytes(&now);
   FlushPendingEvent(&now);
@@ -412,22 +417,36 @@ static void FlushPendingEventAtExit(int code, Datum arg) {
 // Called as each top-level statement starts: the previous query's response has
 // now been flushed to the socket, so close out its byte count and start a new
 // window for the statement about to run.
-static void BeginTopLevelNetWindow(void) {
-  if (!net_exit_hook_registered) {
-    before_shmem_exit(FlushPendingEventAtExit, (Datum)0);
-    net_exit_hook_registered = true;
-  }
+static void BeginTopLevelNetWindow(QueryDesc* query) {
   NetBytes now;
   PschGetNetBytes(&now);
   FlushPendingEvent(&now);
   net_start = now;
+  net_query = query;
+  if (!now.valid) {
+    // A backend keeps the same client connection for its lifetime.
+    net_unavailable = true;
+  } else if (!net_exit_hook_registered) {
+    before_shmem_exit(FlushPendingEventAtExit, (Datum)0);
+    net_exit_hook_registered = true;
+  }
 }
 
-// Hold a finished top-level query's event; its byte counts are filled in and
-// the event is enqueued once the next statement starts (or at exit).
-static void HoldTopLevelEvent(const PschEvent* event) {
-  pending_event = *event;
-  have_pending_event = true;
+// Build into the pending slot only for the statement that opened this window.
+// Overlapping portals can finish in a different order than they started.
+static PschEvent* NetEventTarget(PschEvent* local, bool top_level, QueryDesc* query) {
+  if (top_level && net_start.valid && net_query == query && !have_pending_event) {
+    return &pending_event;
+  }
+  return local;
+}
+
+static void PublishStatementEvent(PschEvent* event) {
+  if (event == &pending_event) {
+    have_pending_event = true;
+  } else {
+    PschEnqueueEvent(event);
+  }
 }
 
 static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
@@ -443,11 +462,13 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
   // Record if this is a top-level query (before nesting_level changes in Run)
   if (nesting_level == 0) {
     current_query_is_top_level = true;
+    if (psch_enabled && psch_track_net_bytes && !net_unavailable) {
+      BeginTopLevelNetWindow(query_desc);
+    }
     query_start_ts = GetCurrentTimestamp();
     // Capture CPU time baseline for top-level queries
     if (psch_enabled) {
       getrusage(RUSAGE_SELF, &rusage_start);
-      BeginTopLevelNetWindow();
     }
   } else {
     current_query_is_top_level = false;
@@ -584,20 +605,10 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
     cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, rusage_start.ru_stime);
   }
 
-  PschEvent event;
-  BuildEventFromQueryDesc(query_desc, &event, cpu_user_us, cpu_sys_us);
-
-  // At a top-level query's ExecutorEnd, nesting_level is back to 0 (Run and
-  // Finish have unwound). Hold it so its client byte counts can be filled in
-  // once the response finishes flushing. Nested queries enqueue immediately
-  // with zero bytes: any egress they do cause (e.g. a NOTICE raised inside a
-  // function) lands within the enclosing top-level statement's window and is
-  // charged there, not split out per nested statement.
-  if (nesting_level == 0) {
-    HoldTopLevelEvent(&event);
-  } else {
-    PschEnqueueEvent(&event);
-  }
+  PschEvent local;
+  PschEvent* event = NetEventTarget(&local, nesting_level == 0, query_desc);
+  BuildEventFromQueryDesc(query_desc, event, cpu_user_us, cpu_sys_us);
+  PublishStatementEvent(event);
 
   if (prev_executor_end != NULL) {
     prev_executor_end(query_desc);
@@ -694,8 +705,8 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
 
   // Capture state before execution
   bool is_top_level = (nesting_level == 0);
-  if (is_top_level) {
-    BeginTopLevelNetWindow();
+  if (is_top_level && psch_track_net_bytes && !net_unavailable) {
+    BeginTopLevelNetWindow(NULL);
   }
   TimestampTz start_ts = GetCurrentTimestamp();
   uint64 query_id = pstmt->queryId;
@@ -732,18 +743,12 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
     cpu_sys_us = TimeDiffMicrosec(rusage_util_end.ru_stime, rusage_util_start.ru_stime);
   }
 
-  PschEvent event;
-  BuildEventForUtility(&event, query_id, start_ts, duration_us, is_top_level,
+  PschEvent local;
+  PschEvent* event = NetEventTarget(&local, is_top_level, NULL);
+  BuildEventForUtility(event, query_id, start_ts, duration_us, is_top_level,
                        GetUtilityRowCount(qc), &bufusage_delta, &walusage_delta, cpu_user_us,
                        cpu_sys_us);
-
-  // Match the executor path: hold a top-level statement so its client byte
-  // counts can be attributed, enqueue a nested one straight away.
-  if (is_top_level) {
-    HoldTopLevelEvent(&event);
-  } else {
-    PschEnqueueEvent(&event);
-  }
+  PublishStatementEvent(event);
 }
 
 #undef CALL_PROCESS_UTILITY

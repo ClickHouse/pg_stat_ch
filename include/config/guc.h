@@ -29,6 +29,7 @@ extern int psch_otel_log_max_bytes;
 extern int psch_otel_log_delay_ms;
 extern int psch_otel_metric_interval_ms;
 extern bool psch_track_labels;
+extern bool psch_track_net_bytes;
 extern bool psch_debug_force_locked_overflow;
 extern bool psch_debug_force_locked_error;
 extern int psch_min_duration_us;

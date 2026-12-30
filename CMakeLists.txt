@@ -89,6 +89,13 @@ add_library(pg_stat_ch MODULE
 )
 
 target_compile_features(pg_stat_ch PRIVATE cxx_std_17)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckStructHasMember)
+  check_struct_has_member("struct tcp_info" tcpi_bytes_retrans "linux/tcp.h" PSCH_HAVE_TCP_SEND_COUNTERS)
+  if(PSCH_HAVE_TCP_SEND_COUNTERS)
+    target_compile_definitions(pg_stat_ch PRIVATE PSCH_HAVE_TCP_SEND_COUNTERS)
+  endif()
+endif()
 target_compile_definitions(pg_stat_ch PRIVATE PG_STAT_CH_VERSION="${GIT_VERSION}")
 # Force-include libintl.h before any source file so its declarations are parsed
 # before PostgreSQL's postgres.h defines gettext/ngettext as macros.  The include

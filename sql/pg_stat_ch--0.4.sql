@@ -48,13 +48,3 @@ LANGUAGE C STRICT;
 
 COMMENT ON FUNCTION pg_stat_ch_flush()
 IS 'Trigger immediate flush of queued events to ClickHouse';
-
--- DEBUG/GATE ONLY: raw client-socket egress counters for this backend.
-CREATE FUNCTION pg_stat_ch_net_bytes(
-  OUT bytes_sent bigint,
-  OUT bytes_retrans bigint,
-  OUT valid boolean
-)
-RETURNS record
-AS 'MODULE_PATHNAME', 'pg_stat_ch_net_bytes'
-LANGUAGE C;
