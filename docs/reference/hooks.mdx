@@ -29,7 +29,7 @@ The executor hooks work together to capture metrics for optimizable queries (SEL
 1. Skips parallel workers (to avoid double-counting)
 2. Records active query as parent
 3. Captures the query start timestamp
-4. Initializes CPU time baseline via `getrusage()`
+4. Measures CPU time of executor startup via `getrusage()`
 5. Enables instrumentation to collect buffer/timing stats
 
 ### ExecutorRun_hook
@@ -41,14 +41,15 @@ The executor hooks work together to capture metrics for optimizable queries (SEL
 1. Marks query as active, so nested queries record it as parent
 2. Calls the actual executor
 3. Restores previous active query in PG_FINALLY (even on error)
+4. Adds CPU time of this call to the query's total
 
-This hook is used purely for parent query tracking. The actual metric capture happens in `ExecutorEnd_hook`.
+The actual metric capture happens in `ExecutorEnd_hook`.
 
 ### ExecutorFinish_hook
 
 **Called:** After execution completes but before cleanup (handles AFTER triggers).
 
-**What pg_stat_ch does:** Same as ExecutorRun - tracks active query only.
+**What pg_stat_ch does:** Same as ExecutorRun - tracks active query and CPU time.
 
 ### ExecutorEnd_hook
 
@@ -57,9 +58,8 @@ This hook is used purely for parent query tracking. The actual metric capture ha
 **What pg_stat_ch does:**
 
 1. Finalizes instrumentation (`InstrEndLoop`)
-2. Computes CPU time delta from `getrusage()`
-3. Extracts all metrics from `QueryDesc`
-4. Builds a `PschEvent` and enqueues it to shared memory
+2. Extracts all metrics from `QueryDesc`
+3. Builds a `PschEvent` and enqueues it to shared memory
 
 ## Metrics Captured from QueryDesc
 
@@ -171,15 +171,14 @@ Parallel workers execute portions of a query plan. pg_stat_ch:
 │                     PostgreSQL Backend                          │
 ├─────────────────────────────────────────────────────────────────┤
 │  ExecutorStart_hook                                             │
-│    ├─ Record start time, CPU baseline                           │
+│    ├─ Record start time, CPU time                               │
 │    └─ Enable instrumentation                                    │
 │                                                                 │
 │  ExecutorRun_hook / ExecutorFinish_hook                         │
-│    └─ Track active query                                        │
+│    └─ Track active query, CPU time                              │
 │                                                                 │
 │  ExecutorEnd_hook                                               │
 │    ├─ Finalize instrumentation                                  │
-│    ├─ Compute CPU delta                                         │
 │    ├─ Extract metrics from QueryDesc                            │
 │    └─ Enqueue PschEvent to shared memory                        │
 │                                                                 │

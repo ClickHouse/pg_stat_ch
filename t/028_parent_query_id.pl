@@ -95,11 +95,12 @@ subtest 'nested SPI parent_query_id links to outer' => sub {
     # only when the flush below fires, after the truncate, and pollute the
     # parent_query_id=0 counts we check next.
     $node->safe_psql('postgres', 'SELECT pg_stat_ch_flush()');
-    psch_wait_for_clickhouse_query(
+    my $setup_landed = psch_wait_for_clickhouse_query(
         "SELECT count() FROM pg_stat_ch.events_raw WHERE query_text LIKE '%pqid_inner_marker%'",
         sub { $_[0] >= 3 },
         10,
     );
+    cmp_ok($setup_landed, '>=', 3, 'setup rows landed') or return;
 
     psch_query_clickhouse("TRUNCATE TABLE pg_stat_ch.events_raw");
     psch_reset_stats($node);
@@ -164,15 +165,16 @@ subtest 'log event inside nested SPI links queryid -> outer' => sub {
     });
 
     # See the matching comment in the subtest above: flush and wait so the
-    # setup DDL (4 statements, all naming a pqid_-prefixed identifier)
+    # setup DDL (4 statements, all containing pqid_warn_)
     # actually lands in ClickHouse before the truncate below, rather than
     # racing it.
     $node->safe_psql('postgres', 'SELECT pg_stat_ch_flush()');
-    psch_wait_for_clickhouse_query(
-        "SELECT count() FROM pg_stat_ch.events_raw WHERE query_text LIKE '%pqid_%'",
+    my $setup_landed = psch_wait_for_clickhouse_query(
+        "SELECT count() FROM pg_stat_ch.events_raw WHERE query_text LIKE '%pqid_warn_%'",
         sub { $_[0] >= 4 },
         10,
     );
+    cmp_ok($setup_landed, '>=', 4, 'setup rows landed') or return;
 
     psch_query_clickhouse("TRUNCATE TABLE pg_stat_ch.events_raw");
     psch_reset_stats($node);
@@ -226,6 +228,38 @@ subtest 'log event inside nested SPI links queryid -> outer' => sub {
         'log event query_id and parent_query_id are distinct (no self-parent)');
 };
 
+subtest 'db_app_user_1m excludes nested queries but keeps their warnings' => sub {
+    psch_query_clickhouse("TRUNCATE TABLE pg_stat_ch.db_app_user_1m");
+
+    $node->safe_psql('postgres', q{
+        SET application_name = 'pqid_view';
+        SELECT pqid_warn_outer();
+        SELECT pg_stat_ch_flush();
+    });
+
+    my $landed = psch_wait_for_clickhouse_query(
+        "SELECT count() FROM pg_stat_ch.events_raw WHERE app = 'pqid_view' "
+        . "AND query_text LIKE '%pqid_warn_outer%'",
+        sub { $_[0] >= 1 },
+        10,
+    );
+    cmp_ok($landed, '>=', 1, 'events landed') or return;
+
+    my $nested = psch_query_clickhouse(
+        "SELECT count() FROM pg_stat_ch.events_raw "
+        . "WHERE app = 'pqid_view' AND parent_query_id != 0 AND err_elevel = 0");
+    cmp_ok($nested, '>=', 1, 'nested query is in events_raw');
+
+    my $expected = psch_query_clickhouse(
+        "SELECT count(), sum(duration_us), countIf(err_elevel > 0) FROM pg_stat_ch.events_raw "
+        . "WHERE app = 'pqid_view' AND (parent_query_id = 0 OR err_elevel > 0)");
+    like($expected, qr/\t1$/, 'nested warning is in events_raw');
+    is(psch_query_clickhouse(
+        "SELECT countMerge(calls_state), sumMerge(duration_sum_state), sumMerge(errors_sum_state) "
+        . "FROM pg_stat_ch.db_app_user_1m WHERE app = 'pqid_view'"),
+        $expected, 'view matches top-level queries plus log events');
+};
+
 # Cursors stay open across statements, and may never reach ExecutorEnd
 subtest 'open cursor does not become parent of later queries' => sub {
     $node->safe_psql('postgres', q{
@@ -244,6 +278,7 @@ subtest 'open cursor does not become parent of later queries' => sub {
         DECLARE c CURSOR FOR SELECT x FROM pqid_cursor_tbl;
         FETCH 1 FROM c;
         SELECT x FROM pqid_during_tbl;
+        SELECT count(*) AS pqid_burn FROM generate_series(1, 2000000);
         CLOSE c;
         COMMIT;
         BEGIN;
@@ -277,6 +312,16 @@ subtest 'open cursor does not become parent of later queries' => sub {
           ON cur.parent_query_id = decl.query_id
         WHERE cur.db_operation = 'SELECT'
     }), '1', 'only closed cursor query has DECLARE as parent');
+
+    my ($cursor_cpu, $burn_cpu) = split /\t/, psch_query_clickhouse(q{
+        SELECT sumIf(cpu_user_time_us + cpu_sys_time_us, parent_query_id IN (
+                   SELECT query_id FROM pg_stat_ch.events_raw
+                   WHERE db_operation = 'UTILITY' AND query_text LIKE 'DECLARE c%')),
+               sumIf(cpu_user_time_us + cpu_sys_time_us, query_text LIKE '%pqid_burn%')
+        FROM pg_stat_ch.events_raw WHERE db_operation = 'SELECT'
+    });
+    cmp_ok($burn_cpu, '>', 0, 'query run while cursor is open uses CPU');
+    cmp_ok($cursor_cpu, '<', $burn_cpu / 2, 'cursor CPU excludes queries run between fetches');
 
     is(psch_query_clickhouse(
         "SELECT count(), countIf(parent_query_id = 0) FROM pg_stat_ch.events_raw "

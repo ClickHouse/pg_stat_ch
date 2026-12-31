@@ -49,6 +49,8 @@ typedef struct PschQueryFrame {
   uint64 queryid;
   uint64 parent_query_id;
   struct rusage rusage_start;
+  int64 cpu_user_us;
+  int64 cpu_sys_us;
   TimestampTz query_start_ts;
 } PschQueryFrame;
 
@@ -238,7 +240,21 @@ static void InitQueryFrame(PschQueryFrame* frame, uint64 queryid) {
   frame->queryid = queryid;
   frame->parent_query_id = active_query != NULL ? active_query->queryid : 0;
   frame->query_start_ts = GetCurrentTimestamp();
+  frame->cpu_user_us = 0;
+  frame->cpu_sys_us = 0;
+}
+
+static void StartQueryCpu(PschQueryFrame* frame) {
   getrusage(RUSAGE_SELF, &frame->rusage_start);
+}
+
+// Sum CPU per hook call, other queries can run between fetches of a cursor
+static void StopQueryCpu(PschQueryFrame* frame) {
+  struct rusage rusage_end;
+  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
+    frame->cpu_user_us += TimeDiffMicrosec(rusage_end.ru_utime, frame->rusage_start.ru_utime);
+    frame->cpu_sys_us += TimeDiffMicrosec(rusage_end.ru_stime, frame->rusage_start.ru_stime);
+  }
 }
 
 static void UnregisterOpenQuery(void* arg) {
@@ -257,10 +273,10 @@ static void RegisterOpenQuery(QueryDesc* query_desc, const PschQueryFrame* frame
 }
 
 // NULL when capture was disabled at ExecutorStart
-static const PschQueryFrame* FindQueryFrame(const QueryDesc* query_desc) {
+static PschQueryFrame* FindQueryFrame(const QueryDesc* query_desc) {
   dlist_iter iter;
   dlist_foreach(iter, &open_queries) {
-    const PschOpenQuery* open_query = dlist_container(PschOpenQuery, node, iter.cur);
+    PschOpenQuery* open_query = dlist_container(PschOpenQuery, node, iter.cur);
     if (open_query->query_desc == query_desc) {
       return &open_query->frame;
     }
@@ -319,15 +335,14 @@ static uint64 QueryDurationUs(QueryDesc* query_desc, TimestampTz start_ts) {
 }
 
 static void BuildEventFromQueryDesc(QueryDesc* query_desc, PschEvent* event,
-                                    const PschQueryFrame* frame, int64 cpu_user_us,
-                                    int64 cpu_sys_us) {
+                                    const PschQueryFrame* frame) {
   InitBaseEvent(event, frame->query_start_ts, frame->parent_query_id,
                 ConvertCmdType(query_desc->operation));
   event->queryid = query_desc->plannedstmt->queryId;
   // Match pg_stat_statements row counts across cursor fetches.
   event->rows = query_desc->estate->es_total_processed;
-  event->cpu_user_time_us = cpu_user_us;
-  event->cpu_sys_time_us = cpu_sys_us;
+  event->cpu_user_time_us = frame->cpu_user_us;
+  event->cpu_sys_time_us = frame->cpu_sys_us;
 
   // Instrumentation data (duration, buffer, WAL)
   event->duration_us = QueryDurationUs(query_desc, frame->query_start_ts);
@@ -435,6 +450,7 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
   if (track) {
     InitQueryFrame(&frame, query_desc->plannedstmt->queryId);
     active_query = &frame;
+    StartQueryCpu(&frame);
   }
 
   PG_TRY();
@@ -450,6 +466,7 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
   PG_END_TRY();
 
   if (track) {
+    StopQueryCpu(&frame);
     RegisterOpenQuery(query_desc, &frame);
   }
 
@@ -486,9 +503,10 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
   }
 
   const PschQueryFrame* prev_active = active_query;
-  const PschQueryFrame* frame = FindQueryFrame(query_desc);
+  PschQueryFrame* frame = FindQueryFrame(query_desc);
   if (frame != NULL) {
     active_query = frame;
+    StartQueryCpu(frame);
   }
   PG_TRY();
   {
@@ -509,6 +527,10 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
   PG_FINALLY();
   { active_query = prev_active; }
   PG_END_TRY();
+
+  if (frame != NULL) {
+    StopQueryCpu(frame);
+  }
 }
 
 static void PschExecutorFinish(QueryDesc* query_desc) {
@@ -522,9 +544,10 @@ static void PschExecutorFinish(QueryDesc* query_desc) {
   }
 
   const PschQueryFrame* prev_active = active_query;
-  const PschQueryFrame* frame = FindQueryFrame(query_desc);
+  PschQueryFrame* frame = FindQueryFrame(query_desc);
   if (frame != NULL) {
     active_query = frame;
+    StartQueryCpu(frame);
   }
   PG_TRY();
   {
@@ -537,6 +560,10 @@ static void PschExecutorFinish(QueryDesc* query_desc) {
   PG_FINALLY();
   { active_query = prev_active; }
   PG_END_TRY();
+
+  if (frame != NULL) {
+    StopQueryCpu(frame);
+  }
 }
 
 static void PschExecutorEnd(QueryDesc* query_desc) {
@@ -568,16 +595,8 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
     return;
   }
 
-  int64 cpu_user_us = 0;
-  int64 cpu_sys_us = 0;
-  struct rusage rusage_end;
-  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
-    cpu_user_us = TimeDiffMicrosec(rusage_end.ru_utime, frame->rusage_start.ru_utime);
-    cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, frame->rusage_start.ru_stime);
-  }
-
   PschEvent event;
-  BuildEventFromQueryDesc(query_desc, &event, frame, cpu_user_us, cpu_sys_us);
+  BuildEventFromQueryDesc(query_desc, &event, frame);
   PschEnqueueEvent(&event);
 
   if (prev_executor_end != NULL) {
@@ -664,6 +683,7 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   const PschQueryFrame* prev_active = active_query;
   PschQueryFrame frame;
   InitQueryFrame(&frame, pstmt->queryId);
+  StartQueryCpu(&frame);
 
   uint64 query_id = pstmt->queryId;
   BufferUsage bufusage_start = pgBufferUsage;
@@ -694,18 +714,12 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   BufferUsageAccumDiff(&bufusage_delta, &pgBufferUsage, &bufusage_start);
   WalUsageAccumDiff(&walusage_delta, &pgWalUsage, &walusage_start);
 
-  int64 cpu_user_us = 0;
-  int64 cpu_sys_us = 0;
-  struct rusage rusage_end;
-  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
-    cpu_user_us = TimeDiffMicrosec(rusage_end.ru_utime, frame.rusage_start.ru_utime);
-    cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, frame.rusage_start.ru_stime);
-  }
+  StopQueryCpu(&frame);
 
   PschEvent event;
   BuildEventForUtility(&event, query_id, frame.query_start_ts, duration_us, frame.parent_query_id,
-                       GetUtilityRowCount(qc), &bufusage_delta, &walusage_delta, cpu_user_us,
-                       cpu_sys_us);
+                       GetUtilityRowCount(qc), &bufusage_delta, &walusage_delta, frame.cpu_user_us,
+                       frame.cpu_sys_us);
   PschEnqueueEvent(&event);
 }
 

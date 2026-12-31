@@ -22,7 +22,7 @@ The table is partitioned by date (`toDate(ts_start)`) and ordered by `ts_start` 
 | `username` | `LowCardinality(String)` | PostgreSQL user or role that executed the query. |
 | `pid` | `Int32` | Backend process ID. Correlate with `pg_stat_activity` for session-level debugging. |
 | `query_id` | `Int64` | 64-bit hash of the normalized query. Queries that differ only in literal constants share the same `query_id`. This is how you group "the same query" across executions. Requires `compute_query_id = on` in PostgreSQL. |
-| `parent_query_id` | `Int64` | `query_id` of calling query, for example function that ran this statement. `0` for top-level queries. Filter on `parent_query_id = 0` to avoid double-counting nested queries. |
+| `parent_query_id` | `Int64` | `query_id` of calling query, for example function that ran this statement. `0` for top-level queries. Filter on `parent_query_id = 0` to avoid double-counting nested queries. Not available in `events_recent_1h`, which keeps the columns it was created with. |
 | `cmd_type` | `LowCardinality(String)` | Command type: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `UTILITY`, `NOTHING`, or `UNKNOWN`. Use for workload characterization (read-heavy vs write-heavy). |
 | `rows` | `UInt64` | Rows returned (SELECT) or affected (INSERT/UPDATE/DELETE). Unexpectedly high values may indicate a missing WHERE clause. |
 | `query` | `String` | Query text, truncated to 2 KB. Literal constants are replaced with `$1`, `$2`, ... placeholders to prevent sensitive data from being exported. |
@@ -105,7 +105,7 @@ Write-Ahead Log metrics show write activity. Useful for replication bandwidth pl
 
 ## CPU time
 
-User vs system CPU time breakdown. Measured via `getrusage()`.
+User vs system CPU time breakdown. Measured via `getrusage()` while the query runs, including its nested queries. Queries run between fetches of a cursor are not included.
 
 | Column | Type | Description |
 |---|---|---|
