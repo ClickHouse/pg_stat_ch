@@ -10,6 +10,7 @@
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "jit/jit.h"
+#include "lib/ilist.h"
 #include "libpq/auth.h"
 #include "libpq/libpq-be.h"
 #include "miscadmin.h"
@@ -20,6 +21,7 @@
 #include "tcop/utility.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/timestamp.h"
 
 #include "compat.h"
@@ -43,37 +45,26 @@ static ProcessUtility_hook_type prev_process_utility = NULL;
 static emit_log_hook_type prev_emit_log_hook = NULL;
 static ClientAuthentication_hook_type prev_client_authentication = NULL;
 
-// nesting_level is the slot index of the currently-active frame: it moves
-// only where frames move (PschExecutorStart++ / PschExecutorEnd--, and the
-// same pair inside PschProcessUtility around its body).  Run/Finish do not
-// touch it.  Tying push to the same point as the increment means every
-// reader knows exactly what each slot represents — no offset
-// reinterpretation by phase.
-//
-// nesting_level == -1 is the resting state (no query active).  Push
-// increments before writing; pop reads before decrementing.  A negative
-// nesting_level doubles as the "no active query" check used by
-// TopQueryFrame/PopQueryFrame.
-//
-// parent_query_id is captured into the frame at push time, so any reader
-// fetches frame->parent_query_id directly regardless of whether it's at an
-// emit hook or inside the body via CaptureLogEvent.  The top of the stack
-// is uniformly slot[nesting_level].
-//
-// PSCH_MAX_NESTING_DEPTH is a small fixed cap.  Frames at greater depth are
-// not written; the corresponding emit at that depth falls back to zero CPU
-// and parent_query_id 0.  PL/pgSQL recursion is capped well below 16 by
-// PostgreSQL's max_stack_depth, so the cap is defensive against runaway
-// recursion rather than a normal-case constraint.
-#define PSCH_MAX_NESTING_DEPTH 16
 typedef struct PschQueryFrame {
   uint64 queryid;
-  uint64 parent_query_id;  // captured from the previous top at push time
+  uint64 parent_query_id;
   struct rusage rusage_start;
   TimestampTz query_start_ts;
 } PschQueryFrame;
-static PschQueryFrame query_stack[PSCH_MAX_NESTING_DEPTH];
-static int nesting_level = -1;
+
+// Query whose hook body is running, NULL when idle
+static const PschQueryFrame* active_query = NULL;
+
+// Lives in es_query_cxt, so abort without ExecutorEnd also unregisters
+typedef struct PschOpenQuery {
+  PschQueryFrame frame;
+  QueryDesc* query_desc;
+  dlist_node node;
+  MemoryContextCallback unregister;
+} PschOpenQuery;
+
+// Cursors interleave with other queries, so executors don't end in LIFO order
+static dlist_head open_queries = DLIST_STATIC_INIT(open_queries);
 
 // Deadlock prevention for emit_log_hook
 static bool disable_error_capture = false;
@@ -243,54 +234,38 @@ static void InitBaseEvent(PschEvent* event, TimestampTz ts_start, uint64 parent_
   CopySessionContext(event);
 }
 
-// Push a frame for the about-to-execute query, returning the frame pointer
-// (NULL if depth has exceeded the cap — we still bump nesting_level so the
-// matching pop balances).  parent_query_id is captured here from the
-// previous top, so every later reader fetches it directly from the frame
-// without reinterpreting slot offsets.
-static PschQueryFrame* PushQueryFrame(uint64 queryid) {
-  nesting_level++;
-  if (nesting_level >= PSCH_MAX_NESTING_DEPTH) {
-    // Runaway nesting — log once per overflowing push so it's visible if it
-    // happens in practice, but stay non-fatal so the query itself still
-    // runs.  The pop on this push is still balanced (nesting_level keeps
-    // incrementing past the cap).
-    elog(WARNING,
-         "pg_stat_ch: query nesting depth %d exceeds cap %d; CPU and "
-         "parent_query_id telemetry will be missing for this frame",
-         nesting_level, PSCH_MAX_NESTING_DEPTH);
-    return NULL;
-  }
-  PschQueryFrame* frame = &query_stack[nesting_level];
+static void InitQueryFrame(PschQueryFrame* frame, uint64 queryid) {
   frame->queryid = queryid;
-  frame->parent_query_id = (nesting_level > 0) ? query_stack[nesting_level - 1].queryid : 0;
+  frame->parent_query_id = active_query != NULL ? active_query->queryid : 0;
   frame->query_start_ts = GetCurrentTimestamp();
   getrusage(RUSAGE_SELF, &frame->rusage_start);
-  return frame;
 }
 
-// Return a pointer to the top frame (the currently-active query) without
-// changing depth.  NULL if the stack is empty or depth is past the cap.
-static const PschQueryFrame* TopQueryFrame(void) {
-  if (nesting_level < 0 || nesting_level >= PSCH_MAX_NESTING_DEPTH) {
-    return NULL;
-  }
-  return &query_stack[nesting_level];
+static void UnregisterOpenQuery(void* arg) {
+  dlist_delete(&((PschOpenQuery*)arg)->node);
 }
 
-// Pop the top frame and return its still-valid data (slots are never zeroed
-// — next push at the same depth overwrites).  NULL if the stack was empty
-// or its matching push had been past the cap.
-static const PschQueryFrame* PopQueryFrame(void) {
-  if (nesting_level < 0) {
-    return NULL;
+static void RegisterOpenQuery(QueryDesc* query_desc, const PschQueryFrame* frame) {
+  MemoryContext query_cxt = query_desc->estate->es_query_cxt;
+  PschOpenQuery* open_query = MemoryContextAlloc(query_cxt, sizeof(PschOpenQuery));
+  open_query->frame = *frame;
+  open_query->query_desc = query_desc;
+  open_query->unregister.func = UnregisterOpenQuery;
+  open_query->unregister.arg = open_query;
+  dlist_push_head(&open_queries, &open_query->node);
+  MemoryContextRegisterResetCallback(query_cxt, &open_query->unregister);
+}
+
+// NULL when capture was disabled at ExecutorStart
+static const PschQueryFrame* FindQueryFrame(const QueryDesc* query_desc) {
+  dlist_iter iter;
+  dlist_foreach(iter, &open_queries) {
+    const PschOpenQuery* open_query = dlist_container(PschOpenQuery, node, iter.cur);
+    if (open_query->query_desc == query_desc) {
+      return &open_query->frame;
+    }
   }
-  int top = nesting_level;
-  nesting_level--;
-  if (top >= PSCH_MAX_NESTING_DEPTH) {
-    return NULL;
-  }
-  return &query_stack[top];
+  return NULL;
 }
 
 // Copy query text into the event buffer from the parse-time LRU cache.
@@ -343,9 +318,11 @@ static uint64 QueryDurationUs(QueryDesc* query_desc, TimestampTz start_ts) {
 #endif
 }
 
-static void BuildEventFromQueryDesc(QueryDesc* query_desc, PschEvent* event, TimestampTz start_ts,
-                                    uint64 parent_query_id, int64 cpu_user_us, int64 cpu_sys_us) {
-  InitBaseEvent(event, start_ts, parent_query_id, ConvertCmdType(query_desc->operation));
+static void BuildEventFromQueryDesc(QueryDesc* query_desc, PschEvent* event,
+                                    const PschQueryFrame* frame, int64 cpu_user_us,
+                                    int64 cpu_sys_us) {
+  InitBaseEvent(event, frame->query_start_ts, frame->parent_query_id,
+                ConvertCmdType(query_desc->operation));
   event->queryid = query_desc->plannedstmt->queryId;
   // Match pg_stat_statements row counts across cursor fetches.
   event->rows = query_desc->estate->es_total_processed;
@@ -353,7 +330,7 @@ static void BuildEventFromQueryDesc(QueryDesc* query_desc, PschEvent* event, Tim
   event->cpu_sys_time_us = cpu_sys_us;
 
   // Instrumentation data (duration, buffer, WAL)
-  event->duration_us = QueryDurationUs(query_desc, start_ts);
+  event->duration_us = QueryDurationUs(query_desc, frame->query_start_ts);
   Instrumentation* instr = PschQueryInstr(query_desc);
   if (instr != NULL) {
     CopyBufferUsage(event, &instr->bufusage);
@@ -453,11 +430,12 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
   }
 #endif
 
-  // Push our frame.  The matching pop is in PschExecutorEnd.  The PG_TRY
-  // wraps everything between push and function-return so any longjmp
-  // before End fires — including from InstrAlloc OOM — pops the frame on
-  // the unwind.  Run/Finish use the same shape for the body.
-  PushQueryFrame(query_desc->plannedstmt->queryId);
+  const PschQueryFrame* prev_active = active_query;
+  PschQueryFrame frame;
+  if (track) {
+    InitQueryFrame(&frame, query_desc->plannedstmt->queryId);
+    active_query = &frame;
+  }
 
   PG_TRY();
   {
@@ -466,27 +444,24 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
     } else {
       standard_ExecutorStart(query_desc, eflags);
     }
+  }
+  PG_FINALLY();
+  { active_query = prev_active; }
+  PG_END_TRY();
+
+  if (track) {
+    RegisterOpenQuery(query_desc, &frame);
+  }
 
 #if PG_VERSION_NUM < 190000
-    if (track && query_desc->totaltime == NULL) {
-      MemoryContext oldcxt = MemoryContextSwitchTo(query_desc->estate->es_query_cxt);
-      query_desc->totaltime = InstrAlloc(1, INSTRUMENT_ALL, false);
-      MemoryContextSwitchTo(oldcxt);
-    }
+  if (track && query_desc->totaltime == NULL) {
+    MemoryContext oldcxt = MemoryContextSwitchTo(query_desc->estate->es_query_cxt);
+    query_desc->totaltime = InstrAlloc(1, INSTRUMENT_ALL, false);
+    MemoryContextSwitchTo(oldcxt);
+  }
 #endif
-  }
-  PG_CATCH();
-  {
-    PopQueryFrame();
-    PG_RE_THROW();
-  }
-  PG_END_TRY();
 }
 
-// Run does no nesting_level bookkeeping of its own — the frame was pushed
-// in Start and will be popped in End on success.  We only wrap the chain
-// in PG_TRY/PG_CATCH so that if the body longjmps (the common error path),
-// we pop nesting_level on the unwind and stay balanced.
 #if PG_VERSION_NUM >= 180000
 static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint64 count) {
 #else
@@ -494,7 +469,6 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
                             bool execute_once) {
 #endif
   if (IsParallelWorker()) {
-    // Parallel workers never pushed, so they don't pop and don't need PG_CATCH.
 #if PG_VERSION_NUM >= 180000
     if (prev_executor_run != NULL) {
       prev_executor_run(query_desc, direction, count);
@@ -511,6 +485,11 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
     return;
   }
 
+  const PschQueryFrame* prev_active = active_query;
+  const PschQueryFrame* frame = FindQueryFrame(query_desc);
+  if (frame != NULL) {
+    active_query = frame;
+  }
   PG_TRY();
   {
 #if PG_VERSION_NUM >= 180000
@@ -527,11 +506,8 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
     }
 #endif
   }
-  PG_CATCH();
-  {
-    PopQueryFrame();
-    PG_RE_THROW();
-  }
+  PG_FINALLY();
+  { active_query = prev_active; }
   PG_END_TRY();
 }
 
@@ -545,8 +521,11 @@ static void PschExecutorFinish(QueryDesc* query_desc) {
     return;
   }
 
-  // Finish does no nesting_level bookkeeping of its own; only PG_CATCH-pop
-  // on error so the unwind stays balanced.
+  const PschQueryFrame* prev_active = active_query;
+  const PschQueryFrame* frame = FindQueryFrame(query_desc);
+  if (frame != NULL) {
+    active_query = frame;
+  }
   PG_TRY();
   {
     if (prev_executor_finish != NULL) {
@@ -555,32 +534,15 @@ static void PschExecutorFinish(QueryDesc* query_desc) {
       standard_ExecutorFinish(query_desc);
     }
   }
-  PG_CATCH();
-  {
-    PopQueryFrame();
-    PG_RE_THROW();
-  }
+  PG_FINALLY();
+  { active_query = prev_active; }
   PG_END_TRY();
 }
 
 static void PschExecutorEnd(QueryDesc* query_desc) {
-  if (IsParallelWorker()) {
-    // Parallel workers never pushed in Start, so don't pop here.
-    if (prev_executor_end != NULL) {
-      prev_executor_end(query_desc);
-    } else {
-      standard_ExecutorEnd(query_desc);
-    }
-    return;
-  }
-
-  // Pop the frame Start pushed.  Slot data remains valid through the
-  // returned pointer (slots are never zeroed), so we keep reading from it
-  // through the rest of this function.  Null only if the matching push
-  // had been past the cap.
-  const PschQueryFrame* frame = PopQueryFrame();
-
-  if (!psch_enabled || query_desc->plannedstmt->queryId == UINT64CONST(0)) {
+  const PschQueryFrame* frame =
+      psch_enabled && !IsParallelWorker() ? FindQueryFrame(query_desc) : NULL;
+  if (frame == NULL) {
     if (prev_executor_end != NULL) {
       prev_executor_end(query_desc);
     } else {
@@ -595,15 +557,7 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
   }
 #endif
 
-  // start_ts falls back to "now" so the duration computation below yields
-  // ~0us if the frame is null, rather than ~25 years from subtracting the
-  // PG epoch.  query_desc->totaltime almost always supplies a real
-  // duration from instrumentation; the fallback subtraction is only used
-  // when totaltime wasn't allocated.
-  TimestampTz start_ts = frame ? frame->query_start_ts : GetCurrentTimestamp();
-  uint64 parent_query_id = frame ? frame->parent_query_id : 0;
-
-  uint64 duration_us = QueryDurationUs(query_desc, start_ts);
+  uint64 duration_us = QueryDurationUs(query_desc, frame->query_start_ts);
 
   if (!ShouldSampleEvent(duration_us)) {
     if (prev_executor_end != NULL) {
@@ -617,13 +571,13 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
   int64 cpu_user_us = 0;
   int64 cpu_sys_us = 0;
   struct rusage rusage_end;
-  if (frame != NULL && getrusage(RUSAGE_SELF, &rusage_end) == 0) {
+  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
     cpu_user_us = TimeDiffMicrosec(rusage_end.ru_utime, frame->rusage_start.ru_utime);
     cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, frame->rusage_start.ru_stime);
   }
 
   PschEvent event;
-  BuildEventFromQueryDesc(query_desc, &event, start_ts, parent_query_id, cpu_user_us, cpu_sys_us);
+  BuildEventFromQueryDesc(query_desc, &event, frame, cpu_user_us, cpu_sys_us);
   PschEnqueueEvent(&event);
 
   if (prev_executor_end != NULL) {
@@ -707,12 +661,9 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   }
   AtSafePoint();
 
-  // Push our frame so any executor hooks fired from within this utility
-  // (e.g. the SELECT inside CREATE TABLE AS) read us as their parent.
-  // PushQueryFrame captures the rusage baseline and start timestamp into
-  // the frame; we use those for the emit below.  The PG_TRY/PG_FINALLY
-  // around the body guarantees the pop on both success and longjmp.
-  const PschQueryFrame* frame = PushQueryFrame(pstmt->queryId);
+  const PschQueryFrame* prev_active = active_query;
+  PschQueryFrame frame;
+  InitQueryFrame(&frame, pstmt->queryId);
 
   uint64 query_id = pstmt->queryId;
   BufferUsage bufusage_start = pgBufferUsage;
@@ -720,10 +671,11 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   instr_time start_time;
   INSTR_TIME_SET_CURRENT(start_time);
 
+  active_query = &frame;
   PG_TRY();
   { CALL_PROCESS_UTILITY(); }
   PG_FINALLY();
-  { PopQueryFrame(); }
+  { active_query = prev_active; }
   PG_END_TRY();
 
   instr_time duration;
@@ -745,19 +697,13 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   int64 cpu_user_us = 0;
   int64 cpu_sys_us = 0;
   struct rusage rusage_end;
-  if (frame != NULL && getrusage(RUSAGE_SELF, &rusage_end) == 0) {
-    cpu_user_us = TimeDiffMicrosec(rusage_end.ru_utime, frame->rusage_start.ru_utime);
-    cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, frame->rusage_start.ru_stime);
+  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
+    cpu_user_us = TimeDiffMicrosec(rusage_end.ru_utime, frame.rusage_start.ru_utime);
+    cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, frame.rusage_start.ru_stime);
   }
 
-  // start_ts falls back to "now" so ts_start in the emitted event is at
-  // least approximately correct rather than the PG epoch.  Matches the
-  // same fallback in PschExecutorEnd.
-  TimestampTz start_ts = frame ? frame->query_start_ts : GetCurrentTimestamp();
-  uint64 parent_query_id = frame ? frame->parent_query_id : 0;
-
   PschEvent event;
-  BuildEventForUtility(&event, query_id, start_ts, duration_us, parent_query_id,
+  BuildEventForUtility(&event, query_id, frame.query_start_ts, duration_us, frame.parent_query_id,
                        GetUtilityRowCount(qc), &bufusage_delta, &walusage_delta, cpu_user_us,
                        cpu_sys_us);
   PschEnqueueEvent(&event);
@@ -805,18 +751,9 @@ static bool ShouldCaptureLog(ErrorData* edata) {
 // message, SQLSTATE, and client/session metadata.
 static void CaptureLogEvent(ErrorData* edata) {
   PschEvent event;
-
-  // Top of the stack is whatever query is currently executing — Start
-  // pushed it, End/ProcessUtility haven't popped yet because we're still
-  // inside the body that fired this elog.  Attribute this log event to the
-  // running query (queryid) and inherit its parent_query_id, captured at
-  // push time.
-  const PschQueryFrame* top = TopQueryFrame();
-  uint64 running_query_id = top ? top->queryid : 0;
-  uint64 parent_query_id = top ? top->parent_query_id : 0;
-
-  InitBaseEvent(&event, GetCurrentTimestamp(), parent_query_id, PSCH_CMD_UNKNOWN);
-  event.queryid = running_query_id;
+  InitBaseEvent(&event, GetCurrentTimestamp(),
+                active_query != NULL ? active_query->parent_query_id : 0, PSCH_CMD_UNKNOWN);
+  event.queryid = active_query != NULL ? active_query->queryid : 0;
 
   UnpackSqlState(edata->sqlerrcode, event.err_sqlstate);
   event.err_elevel = (uint8)(edata->elevel);

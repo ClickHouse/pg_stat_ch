@@ -372,12 +372,6 @@ class OTelArrowExporter : public StatsExporter {
   //   pg_stat_ch.extra_attributes (or "none" default for read_replica_type
   //   per clickgres-platform's convention).
   // - service_version: PG_STAT_CH_VERSION macro, not from extra_attributes.
-  //
-  // parent_query_id is *not* synthesized: PR #95 will add the column to
-  // events_raw and wire PschEvent::parent_query_id through the interface
-  // (StatHCInt64). Sending it before then would either fail the insert
-  // (column doesn't exist in events_raw on main yet) or rely on CH's
-  // unknown-column drop behavior — both worse than just not sending it.
   // ----------------------------------------------------------------
   void RegisterEnvelopeColumns();
 

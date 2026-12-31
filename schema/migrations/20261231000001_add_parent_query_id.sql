@@ -14,6 +14,6 @@ ALTER TABLE pg_stat_ch.events_raw
 
 -- +goose Down
 
--- +goose StatementBegin
-ALTER TABLE pg_stat_ch.events_raw DROP COLUMN IF EXISTS parent_query_id;
--- +goose StatementEnd
+-- Keep column on rollback: ClickHouse refuses to drop it while
+-- events_recent_1h's SELECT * depends on it
+SELECT 1;

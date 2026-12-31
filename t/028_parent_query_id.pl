@@ -226,5 +226,63 @@ subtest 'log event inside nested SPI links queryid -> outer' => sub {
         'log event query_id and parent_query_id are distinct (no self-parent)');
 };
 
+# Cursors stay open across statements, and may never reach ExecutorEnd
+subtest 'open cursor does not become parent of later queries' => sub {
+    $node->safe_psql('postgres', q{
+        CREATE TABLE pqid_cursor_tbl AS SELECT generate_series(1, 10) AS x;
+        CREATE TABLE pqid_during_tbl(x int);
+        CREATE TABLE pqid_after_tbl(x int);
+        CREATE TABLE pqid_deep_tbl(x int);
+        CREATE FUNCTION pqid_recurse(n int) RETURNS int LANGUAGE plpgsql AS $$
+        BEGIN
+            IF n = 0 THEN RETURN (SELECT count(*) FROM pqid_deep_tbl); END IF;
+            RETURN (SELECT pqid_recurse(n - 1));
+        END$$;
+    });
+    $node->safe_psql('postgres', q{
+        BEGIN;
+        DECLARE c CURSOR FOR SELECT x FROM pqid_cursor_tbl;
+        FETCH 1 FROM c;
+        SELECT x FROM pqid_during_tbl;
+        CLOSE c;
+        COMMIT;
+        BEGIN;
+        DECLARE c CURSOR FOR SELECT x FROM pqid_cursor_tbl;
+        FETCH 1 FROM c;
+        ROLLBACK;
+        SELECT x FROM pqid_after_tbl;
+        SELECT pqid_recurse(20);
+        SELECT pg_stat_ch_flush();
+    });
+
+    my $landed = psch_wait_for_clickhouse_query(
+        "SELECT count() FROM pg_stat_ch.events_raw "
+        . "WHERE query_text LIKE '%pqid_recurse(\$%' AND parent_query_id = 0",
+        sub { $_[0] >= 1 },
+        10,
+    );
+    cmp_ok($landed, '>=', 1, 'events landed');
+
+    for my $tbl ('pqid_during_tbl', 'pqid_after_tbl') {
+        is(psch_query_clickhouse(
+            "SELECT count(), countIf(parent_query_id != 0) FROM pg_stat_ch.events_raw "
+            . "WHERE query_text LIKE 'SELECT x FROM $tbl%'"),
+            "1\t0", "$tbl query is top-level");
+    }
+
+    is(psch_query_clickhouse(q{
+        SELECT count() FROM pg_stat_ch.events_raw cur
+        JOIN (SELECT DISTINCT query_id FROM pg_stat_ch.events_raw
+              WHERE db_operation = 'UTILITY' AND query_text LIKE 'DECLARE c%') decl
+          ON cur.parent_query_id = decl.query_id
+        WHERE cur.db_operation = 'SELECT'
+    }), '1', 'only closed cursor query has DECLARE as parent');
+
+    is(psch_query_clickhouse(
+        "SELECT count(), countIf(parent_query_id = 0) FROM pg_stat_ch.events_raw "
+        . "WHERE db_operation = 'SELECT' AND query_text LIKE '%pqid_deep_tbl%'"),
+        "1\t0", 'deeply nested query keeps its parent');
+};
+
 $node->stop();
 done_testing();

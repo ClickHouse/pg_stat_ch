@@ -10,8 +10,8 @@ pg_stat_ch uses PostgreSQL's extensibility hooks to capture query telemetry with
 | Hook | Purpose | When Called |
 |------|---------|-------------|
 | `ExecutorStart_hook` | Initialize instrumentation | Before query execution begins |
-| `ExecutorRun_hook` | Track nesting level | During query execution |
-| `ExecutorFinish_hook` | Track nesting level | After execution, before cleanup |
+| `ExecutorRun_hook` | Track active query | During query execution |
+| `ExecutorFinish_hook` | Track active query | After execution, before cleanup |
 | `ExecutorEnd_hook` | Capture metrics and enqueue event | After query completes |
 | `ProcessUtility_hook` | Capture DDL/utility statements | For non-optimizable statements |
 | `emit_log_hook` | Capture errors and warnings | When PostgreSQL logs a message |
@@ -27,7 +27,7 @@ The executor hooks work together to capture metrics for optimizable queries (SEL
 **What pg_stat_ch does:**
 
 1. Skips parallel workers (to avoid double-counting)
-2. Records if this is a top-level query (nesting_level == 0)
+2. Records active query as parent
 3. Captures the query start timestamp
 4. Initializes CPU time baseline via `getrusage()`
 5. Enables instrumentation to collect buffer/timing stats
@@ -38,17 +38,17 @@ The executor hooks work together to capture metrics for optimizable queries (SEL
 
 **What pg_stat_ch does:**
 
-1. Increments `nesting_level` to track nested queries
+1. Marks query as active, so nested queries record it as parent
 2. Calls the actual executor
-3. Decrements `nesting_level` in PG_FINALLY (even on error)
+3. Restores previous active query in PG_FINALLY (even on error)
 
-This hook is used purely for nesting level tracking. The actual metric capture happens in `ExecutorEnd_hook`.
+This hook is used purely for parent query tracking. The actual metric capture happens in `ExecutorEnd_hook`.
 
 ### ExecutorFinish_hook
 
 **Called:** After execution completes but before cleanup (handles AFTER triggers).
 
-**What pg_stat_ch does:** Same as ExecutorRun - tracks nesting level only.
+**What pg_stat_ch does:** Same as ExecutorRun - tracks active query only.
 
 ### ExecutorEnd_hook
 
@@ -141,20 +141,19 @@ See the [events schema reference](/reference/events-schema#error-level-values) f
 
 PostgreSQL hooks use a chaining pattern - each extension saves the previous hook value and calls it. This ensures pg_stat_ch works alongside other extensions like `pg_stat_statements`, `auto_explain`, etc.
 
-## Nesting Level Tracking
+## Parent Query Tracking
 
-Queries can be nested (e.g., triggers, functions calling queries). pg_stat_ch tracks nesting level to:
-
-1. **Identify top-level queries** - Only top-level queries start CPU time tracking
-2. **Avoid double-counting** - Nested queries are captured separately
+Queries can be nested (e.g., triggers, functions calling queries). Each event carries `parent_query_id`, the `query_id` of the query that was running when it started, or `0` at top level.
 
 ```
-nesting_level = 0  ->  Top-level SELECT
-nesting_level = 1  ->  Trigger fires INSERT
-nesting_level = 2  ->  INSERT trigger calls a function with SELECT
+SELECT                   parent_query_id = 0
+└─ trigger INSERT        parent_query_id = query_id of SELECT
+   └─ function SELECT    parent_query_id = query_id of INSERT
 ```
 
-The `top_level` flag in events indicates whether the query was top-level.
+Metrics of a parent include its nested queries. Filter on `parent_query_id = 0` to avoid double-counting.
+
+A cursor's query has its `DECLARE CURSOR` statement as parent. Statements run while cursor is open are not its children.
 
 ## Parallel Worker Handling
 
@@ -176,7 +175,7 @@ Parallel workers execute portions of a query plan. pg_stat_ch:
 │    └─ Enable instrumentation                                    │
 │                                                                 │
 │  ExecutorRun_hook / ExecutorFinish_hook                         │
-│    └─ Track nesting level                                       │
+│    └─ Track active query                                        │
 │                                                                 │
 │  ExecutorEnd_hook                                               │
 │    ├─ Finalize instrumentation                                  │
