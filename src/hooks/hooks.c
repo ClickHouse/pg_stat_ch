@@ -10,6 +10,7 @@
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "jit/jit.h"
+#include "lib/ilist.h"
 #include "libpq/auth.h"
 #include "libpq/libpq-be.h"
 #include "miscadmin.h"
@@ -20,6 +21,7 @@
 #include "tcop/utility.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/timestamp.h"
 
 #include "compat.h"
@@ -43,20 +45,31 @@ static ProcessUtility_hook_type prev_process_utility = NULL;
 static emit_log_hook_type prev_emit_log_hook = NULL;
 static ClientAuthentication_hook_type prev_client_authentication = NULL;
 
-// Track nesting level to identify top-level queries
-static int nesting_level = 0;
+typedef struct PschQueryFrame {
+  uint64 queryid;
+  uint64 parent_query_id;
+  struct rusage rusage_start;
+  int64 cpu_user_us;
+  int64 cpu_sys_us;
+  TimestampTz query_start_ts;
+} PschQueryFrame;
 
-// CPU time tracking via getrusage
-static struct rusage rusage_start;
+// Query whose hook body is running, NULL when idle
+static const PschQueryFrame* active_query = NULL;
+
+// Lives in es_query_cxt, so abort without ExecutorEnd also unregisters
+typedef struct PschOpenQuery {
+  PschQueryFrame frame;
+  QueryDesc* query_desc;
+  dlist_node node;
+  MemoryContextCallback unregister;
+} PschOpenQuery;
+
+// Cursors interleave with other queries, so executors don't end in LIFO order
+static dlist_head open_queries = DLIST_STATIC_INIT(open_queries);
 
 // Deadlock prevention for emit_log_hook
 static bool disable_error_capture = false;
-
-// Track whether the current query started at top level
-static bool current_query_is_top_level = false;
-
-// Track query start time for duration calculation
-static TimestampTz query_start_ts = 0;
 
 // System initialization flag - set after hooks are installed and shmem is ready
 static bool system_init = false;
@@ -211,16 +224,64 @@ static void CopySessionContext(PschEvent* event) {
   event->application_name_len = (uint8)(GetApplicationName(event->application_name));
 }
 
-static void InitBaseEvent(PschEvent* event, TimestampTz ts_start, bool top_level,
+static void InitBaseEvent(PschEvent* event, TimestampTz ts_start, uint64 parent_query_id,
                           PschCmdType cmd_type) {
   InitEventPartial(event);
   event->ts_start = ts_start;
   event->dbid = MyDatabaseId;
   event->userid = GetUserId();
   event->pid = MyProcPid;
-  event->top_level = top_level;
+  event->parent_query_id = parent_query_id;
   event->cmd_type = cmd_type;
   CopySessionContext(event);
+}
+
+static void InitQueryFrame(PschQueryFrame* frame, uint64 queryid) {
+  frame->queryid = queryid;
+  frame->parent_query_id = active_query != NULL ? active_query->queryid : 0;
+  frame->query_start_ts = GetCurrentTimestamp();
+  frame->cpu_user_us = 0;
+  frame->cpu_sys_us = 0;
+}
+
+static void StartQueryCpu(PschQueryFrame* frame) {
+  getrusage(RUSAGE_SELF, &frame->rusage_start);
+}
+
+// Sum CPU per hook call, other queries can run between fetches of a cursor
+static void StopQueryCpu(PschQueryFrame* frame) {
+  struct rusage rusage_end;
+  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
+    frame->cpu_user_us += TimeDiffMicrosec(rusage_end.ru_utime, frame->rusage_start.ru_utime);
+    frame->cpu_sys_us += TimeDiffMicrosec(rusage_end.ru_stime, frame->rusage_start.ru_stime);
+  }
+}
+
+static void UnregisterOpenQuery(void* arg) {
+  dlist_delete(&((PschOpenQuery*)arg)->node);
+}
+
+static void RegisterOpenQuery(QueryDesc* query_desc, const PschQueryFrame* frame) {
+  MemoryContext query_cxt = query_desc->estate->es_query_cxt;
+  PschOpenQuery* open_query = MemoryContextAlloc(query_cxt, sizeof(PschOpenQuery));
+  open_query->frame = *frame;
+  open_query->query_desc = query_desc;
+  open_query->unregister.func = UnregisterOpenQuery;
+  open_query->unregister.arg = open_query;
+  dlist_push_head(&open_queries, &open_query->node);
+  MemoryContextRegisterResetCallback(query_cxt, &open_query->unregister);
+}
+
+// NULL when capture was disabled at ExecutorStart
+static PschQueryFrame* FindQueryFrame(const QueryDesc* query_desc) {
+  dlist_iter iter;
+  dlist_foreach(iter, &open_queries) {
+    PschOpenQuery* open_query = dlist_container(PschOpenQuery, node, iter.cur);
+    if (open_query->query_desc == query_desc) {
+      return &open_query->frame;
+    }
+  }
+  return NULL;
 }
 
 // Copy query text into the event buffer from the parse-time LRU cache.
@@ -261,10 +322,10 @@ static void CopyParallelWorkerInfo(PschEvent* event pg_attribute_unused(),
 #endif
 }
 
-static uint64 QueryDurationUs(QueryDesc* query_desc) {
+static uint64 QueryDurationUs(QueryDesc* query_desc, TimestampTz start_ts) {
   Instrumentation* instr = PschQueryInstr(query_desc);
   if (instr == NULL) {
-    return (uint64)(GetCurrentTimestamp() - query_start_ts);
+    return (uint64)(GetCurrentTimestamp() - start_ts);
   }
 #if PG_VERSION_NUM >= 190000
   return (uint64)(INSTR_TIME_GET_MICROSEC(instr->total));
@@ -273,18 +334,18 @@ static uint64 QueryDurationUs(QueryDesc* query_desc) {
 #endif
 }
 
-static void BuildEventFromQueryDesc(QueryDesc* query_desc, PschEvent* event, int64 cpu_user_us,
-                                    int64 cpu_sys_us) {
-  InitBaseEvent(event, query_start_ts, current_query_is_top_level,
+static void BuildEventFromQueryDesc(QueryDesc* query_desc, PschEvent* event,
+                                    const PschQueryFrame* frame) {
+  InitBaseEvent(event, frame->query_start_ts, frame->parent_query_id,
                 ConvertCmdType(query_desc->operation));
   event->queryid = query_desc->plannedstmt->queryId;
   // Match pg_stat_statements row counts across cursor fetches.
   event->rows = query_desc->estate->es_total_processed;
-  event->cpu_user_time_us = cpu_user_us;
-  event->cpu_sys_time_us = cpu_sys_us;
+  event->cpu_user_time_us = frame->cpu_user_us;
+  event->cpu_sys_time_us = frame->cpu_sys_us;
 
   // Instrumentation data (duration, buffer, WAL)
-  event->duration_us = QueryDurationUs(query_desc);
+  event->duration_us = QueryDurationUs(query_desc, frame->query_start_ts);
   Instrumentation* instr = PschQueryInstr(query_desc);
   if (instr != NULL) {
     CopyBufferUsage(event, &instr->bufusage);
@@ -373,17 +434,6 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
     return;
   }
 
-  // Record if this is a top-level query (before nesting_level changes in Run)
-  if (nesting_level == 0) {
-    current_query_is_top_level = true;
-    query_start_ts = GetCurrentTimestamp();
-    // Capture CPU time baseline for top-level queries
-    if (psch_enabled) {
-      getrusage(RUSAGE_SELF, &rusage_start);
-    }
-  } else {
-    current_query_is_top_level = false;
-  }
   if (psch_enabled) {
     AtSafePoint();
   }
@@ -395,10 +445,29 @@ static void PschExecutorStart(QueryDesc* query_desc, int eflags) {
   }
 #endif
 
-  if (prev_executor_start != NULL) {
-    prev_executor_start(query_desc, eflags);
-  } else {
-    standard_ExecutorStart(query_desc, eflags);
+  const PschQueryFrame* prev_active = active_query;
+  PschQueryFrame frame;
+  if (track) {
+    InitQueryFrame(&frame, query_desc->plannedstmt->queryId);
+    active_query = &frame;
+    StartQueryCpu(&frame);
+  }
+
+  PG_TRY();
+  {
+    if (prev_executor_start != NULL) {
+      prev_executor_start(query_desc, eflags);
+    } else {
+      standard_ExecutorStart(query_desc, eflags);
+    }
+  }
+  PG_FINALLY();
+  { active_query = prev_active; }
+  PG_END_TRY();
+
+  if (track) {
+    StopQueryCpu(&frame);
+    RegisterOpenQuery(query_desc, &frame);
   }
 
 #if PG_VERSION_NUM < 190000
@@ -433,7 +502,12 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
     return;
   }
 
-  nesting_level++;
+  const PschQueryFrame* prev_active = active_query;
+  PschQueryFrame* frame = FindQueryFrame(query_desc);
+  if (frame != NULL) {
+    active_query = frame;
+    StartQueryCpu(frame);
+  }
   PG_TRY();
   {
 #if PG_VERSION_NUM >= 180000
@@ -451,8 +525,12 @@ static void PschExecutorRun(QueryDesc* query_desc, ScanDirection direction, uint
 #endif
   }
   PG_FINALLY();
-  { nesting_level--; }
+  { active_query = prev_active; }
   PG_END_TRY();
+
+  if (frame != NULL) {
+    StopQueryCpu(frame);
+  }
 }
 
 static void PschExecutorFinish(QueryDesc* query_desc) {
@@ -465,7 +543,12 @@ static void PschExecutorFinish(QueryDesc* query_desc) {
     return;
   }
 
-  nesting_level++;
+  const PschQueryFrame* prev_active = active_query;
+  PschQueryFrame* frame = FindQueryFrame(query_desc);
+  if (frame != NULL) {
+    active_query = frame;
+    StartQueryCpu(frame);
+  }
   PG_TRY();
   {
     if (prev_executor_finish != NULL) {
@@ -475,12 +558,18 @@ static void PschExecutorFinish(QueryDesc* query_desc) {
     }
   }
   PG_FINALLY();
-  { nesting_level--; }
+  { active_query = prev_active; }
   PG_END_TRY();
+
+  if (frame != NULL) {
+    StopQueryCpu(frame);
+  }
 }
 
 static void PschExecutorEnd(QueryDesc* query_desc) {
-  if (!psch_enabled || IsParallelWorker() || query_desc->plannedstmt->queryId == UINT64CONST(0)) {
+  const PschQueryFrame* frame =
+      psch_enabled && !IsParallelWorker() ? FindQueryFrame(query_desc) : NULL;
+  if (frame == NULL) {
     if (prev_executor_end != NULL) {
       prev_executor_end(query_desc);
     } else {
@@ -495,8 +584,7 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
   }
 #endif
 
-  // Compute duration early for sampling filter
-  uint64 duration_us = QueryDurationUs(query_desc);
+  uint64 duration_us = QueryDurationUs(query_desc, frame->query_start_ts);
 
   if (!ShouldSampleEvent(duration_us)) {
     if (prev_executor_end != NULL) {
@@ -507,17 +595,8 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
     return;
   }
 
-  // Compute CPU time delta from getrusage
-  int64 cpu_user_us = 0;
-  int64 cpu_sys_us = 0;
-  struct rusage rusage_end;
-  if (getrusage(RUSAGE_SELF, &rusage_end) == 0) {
-    cpu_user_us = TimeDiffMicrosec(rusage_end.ru_utime, rusage_start.ru_utime);
-    cpu_sys_us = TimeDiffMicrosec(rusage_end.ru_stime, rusage_start.ru_stime);
-  }
-
   PschEvent event;
-  BuildEventFromQueryDesc(query_desc, &event, cpu_user_us, cpu_sys_us);
+  BuildEventFromQueryDesc(query_desc, &event, frame);
   PschEnqueueEvent(&event);
 
   if (prev_executor_end != NULL) {
@@ -529,10 +608,10 @@ static void PschExecutorEnd(QueryDesc* query_desc) {
 
 // Build a PschEvent for utility statements (no QueryDesc available)
 static void BuildEventForUtility(PschEvent* event, uint64 query_id, TimestampTz start_ts,
-                                 uint64 duration_us, bool is_top_level, uint64 rows,
+                                 uint64 duration_us, uint64 parent_query_id, uint64 rows,
                                  BufferUsage* bufusage, WalUsage* walusage, int64 cpu_user_us,
                                  int64 cpu_sys_us) {
-  InitBaseEvent(event, start_ts, is_top_level, PSCH_CMD_UTILITY);
+  InitBaseEvent(event, start_ts, parent_query_id, PSCH_CMD_UTILITY);
   event->queryid = query_id;
   event->duration_us = duration_us;
   event->rows = rows;
@@ -590,18 +669,6 @@ static uint64 GetUtilityRowCount(QueryCompletion* qc) {
   }
 }
 
-static void ExecuteUtilityWithNesting(PlannedStmt* pstmt, const char* queryString,
-                                      bool readOnlyTree, ProcessUtilityContext context,
-                                      ParamListInfo params, QueryEnvironment* queryEnv,
-                                      DestReceiver* dest, QueryCompletion* qc) {
-  nesting_level++;
-  PG_TRY();
-  { CALL_PROCESS_UTILITY(); }
-  PG_FINALLY();
-  { nesting_level--; }
-  PG_END_TRY();
-}
-
 // ProcessUtility hook - captures DDL and utility statements
 static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool readOnlyTree,
                                ProcessUtilityContext context, ParamListInfo params,
@@ -613,18 +680,23 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   }
   AtSafePoint();
 
-  // Capture state before execution
-  bool is_top_level = (nesting_level == 0);
-  TimestampTz start_ts = GetCurrentTimestamp();
+  const PschQueryFrame* prev_active = active_query;
+  PschQueryFrame frame;
+  InitQueryFrame(&frame, pstmt->queryId);
+  StartQueryCpu(&frame);
+
   uint64 query_id = pstmt->queryId;
   BufferUsage bufusage_start = pgBufferUsage;
   WalUsage walusage_start = pgWalUsage;
-  struct rusage rusage_util_start;
-  getrusage(RUSAGE_SELF, &rusage_util_start);
   instr_time start_time;
   INSTR_TIME_SET_CURRENT(start_time);
 
-  ExecuteUtilityWithNesting(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+  active_query = &frame;
+  PG_TRY();
+  { CALL_PROCESS_UTILITY(); }
+  PG_FINALLY();
+  { active_query = prev_active; }
+  PG_END_TRY();
 
   instr_time duration;
   INSTR_TIME_SET_CURRENT(duration);
@@ -642,18 +714,12 @@ static void PschProcessUtility(PlannedStmt* pstmt, const char* queryString, bool
   BufferUsageAccumDiff(&bufusage_delta, &pgBufferUsage, &bufusage_start);
   WalUsageAccumDiff(&walusage_delta, &pgWalUsage, &walusage_start);
 
-  int64 cpu_user_us = 0;
-  int64 cpu_sys_us = 0;
-  struct rusage rusage_util_end;
-  if (getrusage(RUSAGE_SELF, &rusage_util_end) == 0) {
-    cpu_user_us = TimeDiffMicrosec(rusage_util_end.ru_utime, rusage_util_start.ru_utime);
-    cpu_sys_us = TimeDiffMicrosec(rusage_util_end.ru_stime, rusage_util_start.ru_stime);
-  }
+  StopQueryCpu(&frame);
 
   PschEvent event;
-  BuildEventForUtility(&event, query_id, start_ts, duration_us, is_top_level,
-                       GetUtilityRowCount(qc), &bufusage_delta, &walusage_delta, cpu_user_us,
-                       cpu_sys_us);
+  BuildEventForUtility(&event, query_id, frame.query_start_ts, duration_us, frame.parent_query_id,
+                       GetUtilityRowCount(qc), &bufusage_delta, &walusage_delta, frame.cpu_user_us,
+                       frame.cpu_sys_us);
   PschEnqueueEvent(&event);
 }
 
@@ -699,7 +765,9 @@ static bool ShouldCaptureLog(ErrorData* edata) {
 // message, SQLSTATE, and client/session metadata.
 static void CaptureLogEvent(ErrorData* edata) {
   PschEvent event;
-  InitBaseEvent(&event, GetCurrentTimestamp(), (nesting_level == 0), PSCH_CMD_UNKNOWN);
+  InitBaseEvent(&event, GetCurrentTimestamp(),
+                active_query != NULL ? active_query->parent_query_id : 0, PSCH_CMD_UNKNOWN);
+  event.queryid = active_query != NULL ? active_query->queryid : 0;
 
   UnpackSqlState(edata->sqlerrcode, event.err_sqlstate);
   event.err_elevel = (uint8)(edata->elevel);

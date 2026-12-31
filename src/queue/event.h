@@ -96,11 +96,12 @@ typedef struct PschEvent {
   uint64 duration_us;    // Execution duration in microseconds
 
   // Identity
-  uint64 queryid;        // Query ID (from pg_stat_statements)
-  Oid dbid;              // Database OID
-  Oid userid;            // User OID
-  int32 pid;             // Backend process ID
-  PschCmdType cmd_type;  // Command type (SELECT, UPDATE, etc.)
+  uint64 queryid;          // Query ID (from pg_stat_statements)
+  uint64 parent_query_id;  // queryid of the calling query (0 if top-level)
+  Oid dbid;                // Database OID
+  Oid userid;              // User OID
+  int32 pid;               // Backend process ID
+  PschCmdType cmd_type;    // Command type (SELECT, UPDATE, etc.)
 
   // Results
   uint64 rows;  // Number of rows affected/returned
@@ -158,7 +159,6 @@ typedef struct PschEvent {
   uint8 client_addr_len;  // Actual length
 
   // Query metadata
-  bool top_level;
   uint16 query_len;  // Actual length of query text
 
   // Variable-length text fields — kept last so the fixed-size prefix can be

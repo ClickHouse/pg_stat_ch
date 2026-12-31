@@ -39,11 +39,15 @@ ORDER BY ts_start DESC
 LIMIT 50;
 ```
 
+This view keeps the columns it was created with, so it has no `parent_query_id` or `labels` column. Query `events_raw` for those.
+
 Because this table has a 1-hour TTL, queries against it are fast even if `events_raw` has weeks of data.
 
 ## `query_stats_5m`
 
 Pre-aggregated query statistics in 5-minute buckets. This is the primary view for dashboards and performance monitoring.
+
+Nested queries are included, so summing duration across `query_id` double-counts them.
 
 **Use cases:**
 - QPS trends over time
@@ -132,6 +136,8 @@ ORDER BY bucket;
 ## `db_app_user_1m`
 
 Load breakdown by database, application, user, and command type in 1-minute buckets.
+
+Nested queries are excluded, since their duration is already part of the calling query. Errors and warnings raised inside nested queries are still counted.
 
 **Use cases:**
 - Which application is generating the most load?
